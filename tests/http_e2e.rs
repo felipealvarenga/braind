@@ -224,6 +224,17 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
         consent.headers().get("x-content-type-options").unwrap(),
         "nosniff"
     );
+    let csp = consent
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(
+        !csp.contains("form-action 'self'"),
+        "form-action 'self' breaks OAuth 303 redirects in Chromium"
+    );
     let csrf = extract_csrf(&consent.text().await.unwrap());
 
     // 5b. Cross-origin POST /oauth/authorize is rejected with 403 without consuming session.
