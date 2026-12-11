@@ -241,9 +241,11 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
         .unwrap();
     assert_eq!(cross_origin.status(), 403);
 
-    // 6. Wrong passphrase returns 401 and fresh CSRF.
+    // 5c. Privacy-restricted same-origin POST (`Origin: null` + `Sec-Fetch-Site: same-origin`) is allowed.
     let wrong_pw = client
         .post(format!("{}/oauth/authorize", srv.base_url))
+        .header("Origin", "null")
+        .header("Sec-Fetch-Site", "same-origin")
         .form(&[
             ("csrf_token", csrf.as_str()),
             ("passphrase", "wrong-passphrase"),

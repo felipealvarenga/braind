@@ -742,6 +742,12 @@ fn collect_related_links(
     )?;
 
     for hit in hits.iter().take(5) {
+        if matches!(
+            hit.path.as_str(),
+            "index.md" | "wiki/index.md" | "log.md" | "wiki/log.md"
+        ) {
+            continue;
+        }
         let outgoing = out_stmt.query_map(params![hit.path], |row| row.get::<_, String>(0))?;
         for slug in outgoing.flatten() {
             if !hit_slugs.contains(slug.as_str()) && !GRAPH_NOISE_SLUGS.contains(&slug.as_str()) {

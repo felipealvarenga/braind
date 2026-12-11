@@ -283,8 +283,12 @@ fn read_passphrase(from_stdin: bool) -> Result<String, Box<dyn std::error::Error
     {
         return Ok(val);
     }
-    let first = rpassword::prompt_password("Owner passphrase (min 8 chars): ")?;
-    let second = rpassword::prompt_password("Confirm passphrase: ")?;
+    let first = rpassword::prompt_password("Owner passphrase (min 8 chars): ").map_err(|err| {
+        format!("cannot read from controlling TTY ({err}); pipe passphrase with `--passphrase-stdin` instead")
+    })?;
+    let second = rpassword::prompt_password("Confirm passphrase: ").map_err(|err| {
+        format!("cannot read from controlling TTY ({err}); pipe passphrase with `--passphrase-stdin` instead")
+    })?;
     if first != second {
         return Err("passphrases do not match".into());
     }

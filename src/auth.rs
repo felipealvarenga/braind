@@ -704,13 +704,19 @@ impl AuthStore {
     }
 
     fn check_same_origin(&self, headers: &HeaderMap) -> bool {
-        if let Some(sec_fetch) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
-            && !matches!(sec_fetch, "same-origin" | "none")
+        let sec_fetch = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+        if let Some(sfs) = sec_fetch
+            && !matches!(sfs, "same-origin" | "none")
         {
             return false;
         }
         if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
             let trimmed = origin.trim_end_matches('/');
+            // Browsers/privacy extensions can send `Origin: null` on same-origin form POSTs
+            // (cross-site requests are already blocked by Sec-Fetch-Site above plus the one-time CSRF token).
+            if trimmed == "null" {
+                return true;
+            }
             if let Some(expected) = &self.public_origin {
                 return trimmed.eq_ignore_ascii_case(expected);
             }
@@ -1055,7 +1061,19 @@ pub async fn oauth_authorize_post(
     Form(form): Form<AuthorizeForm>,
 ) -> Response {
     if !auth.check_same_origin(&headers) {
-        tracing::warn!("blocked cross-origin POST /oauth/authorize");
+        let origin = headers
+            .get(ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<missing>");
+        let sec_fetch = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<missing>");
+        tracing::warn!(
+            origin,
+            sec_fetch,
+            "blocked cross-origin POST /oauth/authorize"
+        );
         return plain_error_html(StatusCode::FORBIDDEN, "cross-origin request blocked");
     }
 
@@ -1092,25 +1110,9 @@ pub async fn oauth_authorize_post(
     }
 
     let passphrase = form.passphrase.unwrap_or_default();
-    let auth_hash = auth.clone();
-    let stored_hash = tokio::task::spawn_blocking(move || auth_hash.owner_hash())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
-    let Some(stored_hash) = stored_hash else {
+    let Some(verified) = verify_owner_passphrase(&auth, passphrase).await else {
         return plain_error_html(StatusCode::SERVICE_UNAVAILABLE, "owner passphrase missing");
     };
-
-    let verified = tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&stored_hash).is_ok_and(|parsed| {
-            Argon2::default()
-                .verify_password(passphrase.as_bytes(), &parsed)
-                .is_ok()
-        })
-    })
-    .await
-    .unwrap_or(false);
 
     if !verified {
         tracing::warn!(client = %pending.client_name, "failed owner passphrase on oauth authorize");
@@ -1222,6 +1224,25 @@ pub async fn oauth_token(
             "internal token error",
         ),
     }
+}
+
+async fn verify_owner_passphrase(auth: &AuthStore, passphrase: String) -> Option<bool> {
+    let auth_hash = auth.clone();
+    let stored_hash = tokio::task::spawn_blocking(move || auth_hash.owner_hash())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()?;
+    let ok = tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&stored_hash).is_ok_and(|parsed| {
+            Argon2::default()
+                .verify_password(passphrase.as_bytes(), &parsed)
+                .is_ok()
+        })
+    })
+    .await
+    .unwrap_or(false);
+    Some(ok)
 }
 
 fn rate_limited_html() -> Response {
@@ -1389,7 +1410,7 @@ fn html_security_headers(mut resp: Response) -> Response {
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("referrer-policy", HeaderValue::from_static("same-origin"));
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static(
