@@ -1,0 +1,328 @@
+use std::io::{self, Read};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+use braind::auth::AuthStore;
+use braind::index::BrainIndex;
+use braind::mcp::{build_router, serve_stdio};
+use braind::vault::Vault;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "braind",
+    version,
+    about = "Self-hosted Markdown brain MCP daemon with built-in OAuth 2.1 and FTS5 + wikilink search"
+)]
+struct Cli {
+    /// Directory storing braind.db (SQLite index + auth state).
+    #[arg(long, env = "BRAIND_STATE", global = true)]
+    state: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Set or rotate the owner passphrase used to approve OAuth 2.1 connections (Grok, Claude, `ChatGPT`).
+    Init {
+        /// Read passphrase from stdin instead of interactive TTY prompt.
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+
+    /// Run the Streamable HTTP MCP + OAuth 2.1 server.
+    Serve {
+        /// Path to the Markdown vault root directory.
+        #[arg(long, env = "BRAIND_VAULT")]
+        vault: PathBuf,
+
+        /// Public HTTPS base URL where clients reach braind (e.g. `<https://brain.example.com>`).
+        #[arg(long, env = "BRAIND_URL")]
+        url: String,
+
+        /// Local socket address to bind.
+        #[arg(long, env = "BRAIND_BIND", default_value = "127.0.0.1:8080")]
+        bind: SocketAddr,
+
+        /// Vault-relative folder where `capture` writes new inbox notes.
+        #[arg(long, env = "BRAIND_INBOX", default_value = "inbox/agent-captures")]
+        inbox: PathBuf,
+
+        /// Disable public OAuth Dynamic Client Registration after pairing your apps.
+        #[arg(long, env = "BRAIND_DISABLE_DCR", default_value_t = false)]
+        disable_dcr: bool,
+    },
+
+    /// Run locally over stdio MCP (drop-in local tool mode, no HTTP/OAuth needed).
+    Stdio {
+        /// Path to the Markdown vault root directory.
+        #[arg(long, env = "BRAIND_VAULT")]
+        vault: PathBuf,
+
+        /// Vault-relative folder where `capture` writes new inbox notes.
+        #[arg(long, env = "BRAIND_INBOX", default_value = "inbox/agent-captures")]
+        inbox: PathBuf,
+    },
+
+    /// Manage static Bearer tokens for CLI and remote terminal agents.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+
+    /// Pre-register an OAuth client manually (useful if a client UI does not use Dynamic Client Registration).
+    Oauth {
+        #[command(subcommand)]
+        action: OauthAction,
+    },
+
+    /// Show indexed document count and auth summary.
+    Status {
+        /// Path to the Markdown vault root directory.
+        #[arg(long, env = "BRAIND_VAULT")]
+        vault: PathBuf,
+
+        /// Vault-relative folder where `capture` writes new inbox notes.
+        #[arg(long, env = "BRAIND_INBOX", default_value = "inbox/agent-captures")]
+        inbox: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenAction {
+    /// Create a static Bearer token (printed once).
+    Create {
+        /// Human label recorded as `source` on captures (e.g. "vps-1", "laptop").
+        label: String,
+    },
+    /// List active and revoked tokens.
+    List,
+    /// Revoke all tokens (static and OAuth) matching a label.
+    Revoke { label: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum OauthAction {
+    /// Register an OAuth 2.1 public PKCE client manually.
+    AddClient {
+        /// Display name shown on the approval screen (e.g. "Grok").
+        name: String,
+        /// Allowed HTTPS (or loopback HTTP) redirect URI (repeatable).
+        #[arg(long = "redirect-uri", required = true)]
+        redirect_uris: Vec<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli).await {
+        eprintln!("braind: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let state_dir = cli.state.unwrap_or_else(default_state_dir);
+    let db_path = state_dir.join("braind.db");
+
+    match cli.command {
+        Command::Init { passphrase_stdin } => {
+            let passphrase = read_passphrase(passphrase_stdin)?;
+            let auth = AuthStore::open(&db_path, "http://127.0.0.1:8080")?;
+            auth.set_owner_passphrase(&passphrase)?;
+            println!("Owner passphrase saved in {}", db_path.display());
+        }
+
+        Command::Serve {
+            vault: vault_path,
+            url,
+            bind,
+            inbox,
+            disable_dcr,
+        } => {
+            init_tracing(false);
+            let vault = Vault::open(&vault_path, &inbox)?;
+            let index = Arc::new(BrainIndex::open(vault, &db_path)?);
+            let auth = AuthStore::open_with_options(&db_path, &url, !disable_dcr)?;
+            let docs = index.doc_count()?;
+            let initialized = auth.is_owner_initialized()?;
+
+            tracing::info!(
+                vault = %vault_path.display(),
+                docs,
+                public_url = %auth.public_url(),
+                owner_initialized = initialized,
+                dcr_enabled = !disable_dcr,
+                bind = %bind,
+                "starting braind HTTP MCP server"
+            );
+            if !initialized {
+                tracing::warn!(
+                    "owner passphrase not set; OAuth login disabled until `braind init` is run"
+                );
+            }
+
+            let cancel = CancellationToken::new();
+            let router = build_router(&index, auth, cancel.clone());
+            let listener = TcpListener::bind(bind).await?;
+
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown_signal(cancel))
+                .await?;
+        }
+
+        Command::Stdio {
+            vault: vault_path,
+            inbox,
+        } => {
+            init_tracing(true);
+            let vault = Vault::open(&vault_path, &inbox)?;
+            let index = Arc::new(BrainIndex::open(vault, &db_path)?);
+            serve_stdio(index).await?;
+        }
+
+        Command::Token { action } => handle_token(&db_path, action)?,
+
+        Command::Oauth { action } => {
+            let auth = AuthStore::open(&db_path, "http://127.0.0.1:8080")?;
+            match action {
+                OauthAction::AddClient {
+                    name,
+                    redirect_uris,
+                } => {
+                    let client = auth.register_client_manual(Some(&name), &redirect_uris)?;
+                    println!("{}", serde_json::to_string_pretty(&client)?);
+                }
+            }
+        }
+
+        Command::Status {
+            vault: vault_path,
+            inbox,
+        } => {
+            let vault = Vault::open(&vault_path, &inbox)?;
+            let index = BrainIndex::open(vault, &db_path)?;
+            let auth = AuthStore::open(&db_path, "http://127.0.0.1:8080")?;
+            let docs = index.doc_count()?;
+            let initialized = auth.is_owner_initialized()?;
+            let active_tokens = auth
+                .list_tokens()?
+                .into_iter()
+                .filter(|t| !t.revoked)
+                .count();
+            println!(
+                "vault: {}\ndb: {}\ndocs_indexed: {}\nowner_passphrase_set: {}\nactive_tokens: {}",
+                vault_path.display(),
+                db_path.display(),
+                docs,
+                initialized,
+                active_tokens
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_token(db_path: &Path, action: TokenAction) -> Result<(), Box<dyn std::error::Error>> {
+    let auth = AuthStore::open(db_path, "http://127.0.0.1:8080")?;
+    match action {
+        TokenAction::Create { label } => {
+            let token = auth.create_static_token(&label)?;
+            println!("{token}");
+        }
+        TokenAction::List => {
+            let tokens = auth.list_tokens()?;
+            if tokens.is_empty() {
+                println!("No tokens.");
+            } else {
+                for t in tokens {
+                    let status = if t.revoked { "revoked" } else { "active" };
+                    println!("{}\t{}\t{}", t.label, t.kind, status);
+                }
+            }
+        }
+        TokenAction::Revoke { label } => {
+            let count = auth.revoke_by_label(&label)?;
+            println!("Revoked {count} token(s) for '{label}'.");
+        }
+    }
+    Ok(())
+}
+
+fn default_state_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Path::new(&xdg).join("braind");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return Path::new(&home).join(".local/state/braind");
+    }
+    PathBuf::from(".braind")
+}
+
+fn read_passphrase(from_stdin: bool) -> Result<String, Box<dyn std::error::Error>> {
+    if from_stdin {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        return Ok(buf.trim_end_matches(['\r', '\n']).to_string());
+    }
+    if let Ok(val) = std::env::var("BRAIND_PASSPHRASE")
+        && !val.is_empty()
+    {
+        return Ok(val);
+    }
+    let first = rpassword::prompt_password("Owner passphrase (min 8 chars): ")?;
+    let second = rpassword::prompt_password("Confirm passphrase: ")?;
+    if first != second {
+        return Err("passphrases do not match".into());
+    }
+    Ok(first)
+}
+
+fn init_tracing(stderr_only: bool) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    if stderr_only {
+        builder.with_writer(io::stderr).init();
+    } else {
+        builder.init();
+    }
+}
+
+async fn shutdown_signal(cancel: CancellationToken) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+    cancel.cancel();
+}

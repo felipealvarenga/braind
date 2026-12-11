@@ -1,0 +1,667 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use reqwest::redirect::Policy;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use braind::auth::{AuthStore, sha256_b64};
+use braind::index::BrainIndex;
+use braind::mcp::build_router;
+use braind::vault::Vault;
+
+struct TestServer {
+    _tmp: TempDir,
+    base_url: String,
+    auth: AuthStore,
+    cancel: CancellationToken,
+}
+
+impl TestServer {
+    async fn start() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        fs::create_dir_all(vault_dir.join("wiki/concepts")).unwrap();
+        fs::create_dir_all(vault_dir.join("inbox/agent-captures")).unwrap();
+
+        fs::write(
+            vault_dir.join("wiki/SCHEMA.md"),
+            "# My Vault Schema\nUse small linked pages and never store secrets.\n",
+        )
+        .unwrap();
+        fs::write(
+            vault_dir.join("wiki/index.md"),
+            "# Index\n- [[brain-sync]]\n- [[shared-memory]]\n",
+        )
+        .unwrap();
+        fs::write(
+            vault_dir.join("wiki/concepts/brain-sync.md"),
+            "---\ntitle: Brain Sync\ntags: [architecture]\n---\n\nSee [[shared-memory]] for rules.\n",
+        )
+        .unwrap();
+        fs::write(
+            vault_dir.join("wiki/concepts/shared-memory.md"),
+            "---\ntitle: Shared Memory\ntags: [architecture]\n---\n\nDecisão durável sobre memória.\n",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let db_path = tmp.path().join("braind.db");
+        let vault = Vault::open(&vault_dir, Path::new("inbox/agent-captures")).unwrap();
+        let index = Arc::new(BrainIndex::open(vault, &db_path).unwrap());
+        let auth = AuthStore::open(&db_path, &base_url).unwrap();
+        auth.set_owner_passphrase("correct-horse-battery").unwrap();
+
+        let cancel = CancellationToken::new();
+        let router = build_router(&index, auth.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            _tmp: tmp,
+            base_url,
+            auth,
+            cancel,
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+fn extract_csrf(html: &str) -> String {
+    let marker = "name=\"csrf_token\" value=\"";
+    let start = html.find(marker).expect("csrf_token missing") + marker.len();
+    let end = html[start..].find('"').expect("closing quote missing");
+    html[start..start + end].to_string()
+}
+
+async fn mcp_post(client: &reqwest::Client, url: &str, token: &str, body: Value) -> Value {
+    let resp = client
+        .post(url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "unexpected MCP status");
+    resp.json::<Value>().await.unwrap()
+}
+
+#[tokio::test]
+async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
+    let srv = TestServer::start().await;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Unauthenticated /mcp returns 401 + RFC 9728 WWW-Authenticate header.
+    let unauth = client
+        .post(format!("{}/mcp", srv.base_url))
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    let www = unauth
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(www.contains("/.well-known/oauth-protected-resource"));
+
+    // 2. Metadata discovery.
+    let prm: Value = client
+        .get(format!(
+            "{}/.well-known/oauth-protected-resource",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prm["resource"], format!("{}/mcp", srv.base_url));
+
+    let as_meta: Value = client
+        .get(format!(
+            "{}/.well-known/oauth-authorization-server",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(as_meta["code_challenge_methods_supported"], json!(["S256"]));
+
+    // 3. Dynamic Client Registration (Grok callback style).
+    let redirect_uri = "https://grok.com/connectors-oauth-exchange-code/";
+    let reg = client
+        .post(format!("{}/oauth/register", srv.base_url))
+        .json(&json!({
+            "client_name": "Grok",
+            "redirect_uris": [redirect_uri]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 201);
+    let reg_json: Value = reg.json().await.unwrap();
+    let client_id = reg_json["client_id"].as_str().unwrap().to_string();
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-extra";
+    let challenge = sha256_b64(verifier);
+
+    // 4. Unregistered redirect_uri and foreign resource must fail with 400 (no open redirect).
+    let bad_redir = client
+        .get(format!("{}/oauth/authorize", srv.base_url))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", "https://evil.example/steal"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_redir.status(), 400);
+
+    let bad_resource = client
+        .get(format!("{}/oauth/authorize", srv.base_url))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("resource", "https://evil.example/mcp"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resource.status(), 400);
+
+    // 5. Authorize GET with valid RFC 8707 resource returns consent form with security headers.
+    let mcp_resource = format!("{}/mcp", srv.base_url);
+    let consent = client
+        .get(format!("{}/oauth/authorize", srv.base_url))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("resource", mcp_resource.as_str()),
+            ("state", "xyz-state"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consent.status(), 200);
+    assert_eq!(consent.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        consent.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    let csrf = extract_csrf(&consent.text().await.unwrap());
+
+    // 5b. Cross-origin POST /oauth/authorize is rejected with 403 without consuming session.
+    let cross_origin = client
+        .post(format!("{}/oauth/authorize", srv.base_url))
+        .header("Origin", "https://evil.example")
+        .header("Sec-Fetch-Site", "cross-site")
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("passphrase", "correct-horse-battery"),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_origin.status(), 403);
+
+    // 6. Wrong passphrase returns 401 and fresh CSRF.
+    let wrong_pw = client
+        .post(format!("{}/oauth/authorize", srv.base_url))
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("passphrase", "wrong-passphrase"),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_pw.status(), 401);
+    let csrf2 = extract_csrf(&wrong_pw.text().await.unwrap());
+
+    // 7. Correct passphrase redirects with single-use code + state.
+    let approved = client
+        .post(format!("{}/oauth/authorize", srv.base_url))
+        .form(&[
+            ("csrf_token", csrf2.as_str()),
+            ("passphrase", "correct-horse-battery"),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), 303);
+    let loc = approved
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let parsed_loc = Url::parse(loc).unwrap();
+    let code = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let state = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    assert_eq!(state, "xyz-state");
+
+    // 8. Token exchange works with HTTP Basic client_id fallback and valid PKCE verifier.
+    let tok_resp = client
+        .post(format!("{}/oauth/token", srv.base_url))
+        .basic_auth(&client_id, Some(""))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", verifier),
+            ("resource", mcp_resource.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tok_resp.status(), 200);
+    let tokens: Value = tok_resp.json().await.unwrap();
+    let access1 = tokens["access_token"].as_str().unwrap().to_string();
+    let refresh1 = tokens["refresh_token"].as_str().unwrap().to_string();
+
+    // 9. Access token authenticates MCP call.
+    let init = mcp_post(
+        &client,
+        &format!("{}/mcp", srv.base_url),
+        &access1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "grok", "version": "1.0"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "braind");
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("My Vault Schema")
+    );
+
+    // 10. Refresh token rotation works.
+    let ref_resp = client
+        .post(format!("{}/oauth/token", srv.base_url))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh1.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ref_resp.status(), 200);
+    let rotated: Value = ref_resp.json().await.unwrap();
+    let access2 = rotated["access_token"].as_str().unwrap().to_string();
+    assert_ne!(access1, access2);
+
+    // 11. Replaying old refresh token revokes the client's active tokens.
+    let replay = client
+        .post(format!("{}/oauth/token", srv.base_url))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh1.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 400);
+
+    let after_replay = client
+        .post(format!("{}/mcp", srv.base_url))
+        .header("Authorization", format!("Bearer {access2}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_replay.status(), 401);
+}
+
+#[tokio::test]
+async fn mcp_tools_end_to_end_with_static_bearer_token() {
+    let srv = TestServer::start().await;
+    let client = reqwest::Client::new();
+    let token = srv.auth.create_static_token("vps-agent").unwrap();
+    let mcp_url = format!("{}/mcp", srv.base_url);
+
+    // 0. /healthz returns ok without leaking vault doc counts.
+    let health: Value = client
+        .get(format!("{}/healthz", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health, json!({"status": "ok"}));
+
+    // 1. tools/list returns exactly our 4 tools.
+    let tools = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 4);
+    for expected in ["search", "read", "capture", "write"] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+
+    // 2. Empty search returns overview with wiki/index.md.
+    let overview = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {}}
+        }),
+    )
+    .await;
+    let overview_json: Value =
+        serde_json::from_str(overview["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(overview_json["mode"], "overview");
+    assert_eq!(overview_json["index_path"], "wiki/index.md");
+
+    // 3. Diacritic-insensitive search with include_top_content=true returns top page in 1 call.
+    let found = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "decisao", "include_top_content": true}}
+        }),
+    )
+    .await;
+    let found_json: Value =
+        serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(found_json["hits"][0]["slug"], "shared-memory");
+    assert!(
+        found_json["top_content"]
+            .as_str()
+            .unwrap()
+            .contains("Decisão durável")
+    );
+
+    let page = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "read", "arguments": {"path_or_slug": "shared-memory"}}
+        }),
+    )
+    .await;
+    let page_json: Value =
+        serde_json::from_str(page["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        page_json["backlinks"],
+        json!(["wiki/concepts/brain-sync.md"])
+    );
+
+    // 4. Capture stamps source from Bearer token and is immediately searchable.
+    let cap = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "capture",
+                "arguments": {
+                    "title": "Rust Brain Launch",
+                    "content": "Captured unique quasar insight.",
+                    "tags": ["architecture"]
+                }
+            }
+        }),
+    )
+    .await;
+    let cap_json: Value =
+        serde_json::from_str(cap["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let cap_path = cap_json["path"].as_str().unwrap().to_string();
+
+    let cap_read = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "read", "arguments": {"path_or_slug": cap_path}}
+        }),
+    )
+    .await;
+    let cap_page: Value =
+        serde_json::from_str(cap_read["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        cap_page["content"]
+            .as_str()
+            .unwrap()
+            .contains("source: \"vps-agent\"")
+    );
+
+    let search_cap = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "quasar"}}
+        }),
+    )
+    .await;
+    let search_cap_json: Value =
+        serde_json::from_str(search_cap["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(search_cap_json["hits"].as_array().unwrap().len(), 1);
+
+    // 5. Secret writes (API token and DB URL password) are rejected cleanly.
+    let secret_err = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "capture",
+                "arguments": {
+                    "title": "Bad Paste",
+                    "content": "my token is ghp_1234567890abcdefghijklmnop"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(secret_err["result"]["isError"], true);
+
+    let db_secret_err = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 88,
+            "method": "tools/call",
+            "params": {
+                "name": "capture",
+                "arguments": {
+                    "title": "Bad DB URL",
+                    "content": "postgres://admin:s3cr3tP4ss99@prod.db:5432/app"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(db_secret_err["result"]["isError"], true);
+
+    // 6. Write creates page, enforces CAS sha256 on overwrite, and rejects path traversal.
+    let created = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "write",
+                "arguments": {
+                    "path": "wiki/concepts/new-note.md",
+                    "content": "# New Note\n\nV1.\n"
+                }
+            }
+        }),
+    )
+    .await;
+    let created_json: Value =
+        serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let sha_v1 = created_json["sha256"].as_str().unwrap().to_string();
+
+    let missing_hash = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "write",
+                "arguments": {
+                    "path": "wiki/concepts/new-note.md",
+                    "content": "# New Note\n\nV2.\n"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(missing_hash["result"]["isError"], true);
+
+    let updated = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "write",
+                "arguments": {
+                    "path": "wiki/concepts/new-note.md",
+                    "content": "# New Note\n\nV2.\n",
+                    "expected_sha256": sha_v1
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(updated["result"]["isError"], true);
+
+    let escape = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "write",
+                "arguments": {
+                    "path": "../escape.md",
+                    "content": "# Nope\n"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(escape["result"]["isError"], true);
+
+    // 7. Revoking static token immediately blocks /mcp.
+    assert_eq!(srv.auth.revoke_by_label("vps-agent").unwrap(), 1);
+    let revoked = client
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 13, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), 401);
+}

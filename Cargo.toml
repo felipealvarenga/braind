@@ -1,0 +1,66 @@
+[package]
+name = "braind"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Self-hosted Markdown brain MCP daemon with built-in OAuth 2.1, FTS5 + wikilink graph search, and zero external services"
+license = "MIT"
+readme = "README.md"
+keywords = ["mcp", "markdown", "knowledge-base", "obsidian", "second-brain"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+
+[dependencies]
+argon2 = "0.6"
+axum = "0.8"
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive", "env"] }
+hex = "0.4"
+http = "1"
+jiff = "1.1"
+rand = "0.10"
+rmcp = { version = "3.13", features = [
+  "server",
+  "macros",
+  "transport-streamable-http-server",
+  "transport-io",
+  "schemars",
+] }
+rpassword = "7.5"
+rusqlite = { version = "0.44", features = ["bundled"] }
+schemars = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "signal", "net", "io-std", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+walkdir = "3.1"
+
+[dev-dependencies]
+reqwest = { version = "0.13", features = ["json", "query", "form"] }
+tempfile = "3.27"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+struct_excessive_bools = "allow"
