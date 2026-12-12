@@ -1,0 +1,24 @@
+services:
+  braind:
+    image: ghcr.io/felipealvarenga/braind:latest
+    # To build from source instead of pulling the prebuilt image:
+    # build: ..
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      BRAIND_URL: "https://brain.example.com"
+      BRAIND_VAULT: "/vault"
+      BRAIND_STATE: "/state"
+      BRAIND_BIND: "0.0.0.0:8080"
+      # Set to "true" after pairing your OAuth clients:
+      BRAIND_DISABLE_DCR: "false"
+      RUST_LOG: "info"
+    volumes:
+      # Replace ./vault with the path to your Markdown vault on the host.
+      # Ensure UID 10001 (the container user) has read/write access if using capture/write.
+      - ./vault:/vault
+      - braind_state:/state
+
+volumes:
+  braind_state:

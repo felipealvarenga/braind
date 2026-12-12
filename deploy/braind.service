@@ -1,0 +1,37 @@
+[Unit]
+Description=braind Markdown MCP daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=braind
+Group=braind
+
+Environment=BRAIND_VAULT=/var/lib/braind/vault
+Environment=BRAIND_STATE=/var/lib/braind/state
+Environment=BRAIND_URL=https://brain.example.com
+Environment=BRAIND_BIND=127.0.0.1:8080
+# Uncomment after pairing your OAuth apps (Grok, Claude, ChatGPT):
+# Environment=BRAIND_DISABLE_DCR=true
+Environment=RUST_LOG=info
+
+ExecStart=/usr/local/bin/braind serve
+Restart=on-failure
+RestartSec=5
+
+# Sandboxing & hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/braind/vault /var/lib/braind/state
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
