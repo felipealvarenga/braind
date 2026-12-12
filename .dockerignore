@@ -1,0 +1,11 @@
+.git
+.github
+target
+deploy
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+CHANGELOG.md
+CONTRIBUTING.md
+SECURITY.md

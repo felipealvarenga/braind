@@ -6,8 +6,12 @@ rust-version = "1.89"
 description = "Self-hosted Markdown brain MCP daemon with built-in OAuth 2.1, FTS5 + wikilink graph search, and zero external services"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/felipealvarenga/braind"
+homepage = "https://github.com/felipealvarenga/braind"
+documentation = "https://github.com/felipealvarenga/braind#readme"
 keywords = ["mcp", "markdown", "knowledge-base", "obsidian", "second-brain"]
 categories = ["command-line-utilities", "web-programming::http-server"]
+exclude = [".github/", "deploy/", "Dockerfile", ".dockerignore"]
 
 [dependencies]
 argon2 = "0.6"
