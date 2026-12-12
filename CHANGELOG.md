@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+### Added
+- Startup `--url` validation requiring `https://` (or loopback `http://` for local dev) with no query, fragment, or embedded credentials.
+- `--all` flag on `braind token list` and richer `braind status` output (`schema`, `index`, `approved_oauth_clients`).
+- Windows `%LOCALAPPDATA%\braind` fallback for default state directory.
+- Concrete multi-machine sync guide in `README.md` (zero-sync Tailscale Funnel, Syncthing, and private GitHub repo + optional `git-crypt`).
+
+### Fixed
+- OAuth 2.1 consent form now puts `Approve` before `Deny` in DOM order (preserving visual layout) so pressing Enter after typing the passphrase approves instead of denying.
+- Natural-language LLM search queries now filter common stopwords when meaningful keywords exist, preventing `AND` misses from falling back to noisy `OR` matches.
+- `braind token list` and `braind status` now accurately distinguish `active`, `expired`, and `revoked` tokens.
+- `Authorization` header scheme parsing (`Bearer` / `Basic`) is now case-insensitive per RFC 9110.
+- Enforced 1 MiB read size cap in `Vault::read_markdown`, sanitized CRLF/newlines in `capture` titles and YAML scalars, added clear missing-vault errors, and logged incremental index upsert warnings.
+- Switched CI security audit to prebuilt `cargo-audit` under least-privilege permissions and updated GitHub Actions to Node 24 majors with grouped Dependabot updates.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added
