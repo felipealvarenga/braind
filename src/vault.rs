@@ -15,6 +15,8 @@ use crate::secrets;
 pub const MAX_WRITE_BYTES: usize = 1_048_576;
 
 const STAGING_DIR: &str = ".braind-tmp";
+const SCHEMA_CANDIDATES: &[&str] = &["wiki/SCHEMA.md", "SCHEMA.md", "BRAIN.md"];
+pub const INDEX_CANDIDATES: &[&str] = &["wiki/index.md", "index.md"];
 
 /// Directories ignored during indexing and forbidden for writes.
 pub const IGNORED_DIRS: &[&str] = &[
@@ -90,7 +92,16 @@ pub struct ParsedMarkdown {
 
 impl Vault {
     pub fn open(root: &Path, inbox_rel: &Path) -> Result<Self, VaultError> {
-        let canonical = fs::canonicalize(root)?;
+        let canonical = fs::canonicalize(root).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                VaultError::InvalidPath(format!(
+                    "vault directory does not exist: {}",
+                    root.display()
+                ))
+            } else {
+                VaultError::Io(err)
+            }
+        })?;
         if !canonical.is_dir() {
             return Err(VaultError::InvalidPath(format!(
                 "{} is not a directory",
@@ -189,6 +200,16 @@ impl Vault {
     pub fn read_markdown(&self, raw_rel: &str) -> Result<ReadResult, VaultError> {
         let rel = self.normalize_md_path(raw_rel)?;
         let abs = self.verify_confined(&rel)?;
+        let meta = match fs::metadata(&abs) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(VaultError::NotFound(raw_rel.to_string()));
+            }
+            Err(err) => return Err(VaultError::Io(err)),
+        };
+        if meta.len() > u64::try_from(MAX_WRITE_BYTES).unwrap_or(u64::MAX) {
+            return Err(VaultError::PayloadTooLarge);
+        }
         let content = match fs::read_to_string(&abs) {
             Ok(c) => c,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -324,12 +345,12 @@ impl Vault {
         tags: &[String],
         source: &str,
     ) -> Result<WriteResult, VaultError> {
-        let clean_title = title.trim();
+        let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
         if clean_title.is_empty() {
             return Err(VaultError::InvalidPath("title cannot be empty".into()));
         }
         let today = ZonedDateTime::now().date().to_string();
-        let slug = slugify(clean_title);
+        let slug = slugify(&clean_title);
 
         let mut merged_tags = Vec::with_capacity(tags.len() + 1);
         for t in tags {
@@ -350,7 +371,7 @@ impl Vault {
 
         let doc = format!(
             "---\ntitle: {}\ncreated: {today}\nsource: {}\ntags: [{formatted_tags}]\n---\n\n# {clean_title}\n\n{}\n",
-            yaml_scalar(clean_title),
+            yaml_scalar(&clean_title),
             yaml_scalar(source),
             content.trim_end(),
         );
@@ -378,18 +399,29 @@ impl Vault {
         ))
     }
 
+    /// Return the first existing schema file path, if any.
+    pub fn detected_schema_path(&self) -> Option<&'static str> {
+        SCHEMA_CANDIDATES
+            .iter()
+            .copied()
+            .find(|rel| self.read_markdown(rel).is_ok())
+    }
+
+    /// Return the first existing overview index file path, if any.
+    pub fn detected_index_path(&self) -> Option<&'static str> {
+        INDEX_CANDIDATES
+            .iter()
+            .copied()
+            .find(|rel| self.read_markdown(rel).is_ok())
+    }
+
     /// Build MCP server instructions dynamically from `wiki/SCHEMA.md`, `SCHEMA.md`, or `BRAIN.md`.
     pub fn load_instructions(&self) -> String {
         const MAX_SCHEMA_BYTES: usize = 6_000;
-        let candidates = ["wiki/SCHEMA.md", "SCHEMA.md", "BRAIN.md"];
-        let mut schema_excerpt = None;
-        for rel in candidates {
-            if let Ok(read) = self.read_markdown(rel) {
-                let text = truncate_utf8(&read.content, MAX_SCHEMA_BYTES);
-                schema_excerpt = Some((rel, text));
-                break;
-            }
-        }
+        let schema_excerpt = SCHEMA_CANDIDATES.iter().copied().find_map(|rel| {
+            let read = self.read_markdown(rel).ok()?;
+            Some((rel, truncate_utf8(&read.content, MAX_SCHEMA_BYTES)))
+        });
 
         let base = "\
 You are connected to the owner's personal Markdown brain via braind.
@@ -611,7 +643,7 @@ fn yaml_scalar(val: &str) -> String {
     let escaped = val
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('\n', " ");
+        .replace(['\r', '\n'], " ");
     format!("\"{escaped}\"")
 }
 
@@ -818,6 +850,28 @@ Links to [[shared-agent-memory]] and [[concepts/karpathy-llm-wiki|Wiki]] and [[f
         let second = vault.capture("My Idea", "Second body", &[], "grok")?;
         assert_ne!(first.path, second.path);
         assert!(second.path.ends_with("-2.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_read_and_sanitizes_crlf_frontmatter()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let missing = tmp.path().join("does-not-exist");
+        assert!(matches!(
+            Vault::open(&missing, Path::new("inbox")),
+            Err(VaultError::InvalidPath(msg)) if msg.contains("does not exist")
+        ));
+
+        let vault = Vault::open(tmp.path(), Path::new("inbox/agent-captures"))?;
+        fs::write(tmp.path().join("huge.md"), vec![b'a'; MAX_WRITE_BYTES + 1])?;
+        assert!(matches!(
+            vault.read_markdown("huge.md"),
+            Err(VaultError::PayloadTooLarge)
+        ));
+
+        let captured = vault.capture("Line1\r\nLine2", "Body", &["tag\rone".into()], "cli")?;
+        assert!(!captured.content.contains('\r'));
         Ok(())
     }
 }

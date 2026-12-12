@@ -144,7 +144,9 @@ impl BrainServer {
             let written = index
                 .vault()
                 .capture(&args.title, &args.content, &tags, &source)?;
-            let _ = index.upsert_single(&written.path, &written.content);
+            if let Err(err) = index.upsert_single(&written.path, &written.content) {
+                tracing::warn!(path = %written.path, error = %err, "incremental index update failed after capture");
+            }
             Ok::<_, crate::vault::VaultError>(written)
         })
         .await
@@ -191,7 +193,9 @@ impl BrainServer {
                 &args.content,
                 args.expected_sha256.as_deref(),
             )?;
-            let _ = index.upsert_single(&written.path, &written.content);
+            if let Err(err) = index.upsert_single(&written.path, &written.content) {
+                tracing::warn!(path = %written.path, error = %err, "incremental index update failed after write");
+            }
             Ok::<_, crate::vault::VaultError>(written)
         })
         .await

@@ -58,6 +58,8 @@ pub enum AuthError {
     TooManyRegistrations,
     #[error("dynamic client registration is disabled")]
     DcrDisabled,
+    #[error("invalid public URL: {0}")]
+    InvalidPublicUrl(String),
     #[error("token label cannot be empty")]
     EmptyLabel,
     #[error("auth lock poisoned")]
@@ -101,6 +103,26 @@ pub struct TokenInfo {
     pub revoked: bool,
 }
 
+impl TokenInfo {
+    pub fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= unix_now())
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.revoked && !self.is_expired()
+    }
+
+    pub fn status(&self) -> &'static str {
+        if self.revoked {
+            "revoked"
+        } else if self.is_expired() {
+            "expired"
+        } else {
+            "active"
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RegisteredClient {
     pub client_id: String,
@@ -138,6 +160,7 @@ impl AuthStore {
         public_url: &str,
         dcr_enabled: bool,
     ) -> Result<Self, AuthError> {
+        let trimmed_url = validate_public_url(public_url)?;
         ensure_private_state_dir(db_path)?;
         let conn = Connection::open(db_path)?;
         configure_connection(&conn)?;
@@ -145,7 +168,6 @@ impl AuthStore {
         prune_expired_rows(&conn, unix_now())?;
         set_private_file_perms(db_path);
 
-        let trimmed_url = public_url.trim_end_matches('/').to_string();
         let public_origin = extract_origin(&trimmed_url);
 
         Ok(Self {
@@ -189,6 +211,16 @@ impl AuthStore {
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM owner WHERE id = 1", [], |r| r.get(0))?;
         Ok(count > 0)
+    }
+
+    pub fn approved_client_count(&self) -> Result<usize, AuthError> {
+        let conn = self.conn.lock().map_err(|_| AuthError::LockPoisoned)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM oauth_clients WHERE approved = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     fn owner_hash(&self) -> Result<Option<String>, AuthError> {
@@ -830,12 +862,7 @@ pub async fn require_bearer(
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(|v| parse_auth_scheme(v, "bearer"))
         .map(ToString::to_string);
 
     let Some(token) = bearer else {
@@ -1359,7 +1386,7 @@ fn render_consent_page(
   code {{ color: #e6edf3; background: #21262d; padding: 2px 6px; border-radius: 6px; }}
   .err {{ color: #ff7b72; font-weight: 600; }}
   input[type=password] {{ width: 100%; box-sizing: border-box; padding: .7rem; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; font-size: 1rem; margin: .75rem 0 1rem; }}
-  .row {{ display: flex; gap: .6rem; }}
+  .row {{ display: flex; flex-direction: row-reverse; gap: .6rem; }}
   button {{ flex: 1; padding: .7rem; border-radius: 8px; border: 0; font-weight: 600; font-size: .95rem; cursor: pointer; }}
   .ok {{ background: #238636; color: #fff; }}
   .no {{ background: #21262d; color: #c9d1d9; }}
@@ -1374,8 +1401,8 @@ fn render_consent_page(
     <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">
     <input type=\"password\" name=\"passphrase\" placeholder=\"Owner passphrase\" autocomplete=\"current-password\" autofocus>
     <div class=\"row\">
-      <button class=\"no\" type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>
       <button class=\"ok\" type=\"submit\" name=\"decision\" value=\"approve\">Approve</button>
+      <button class=\"no\" type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>
     </div>
   </form>
 </main>
@@ -1446,13 +1473,17 @@ fn redirect_with_params(
     resp
 }
 
+fn parse_auth_scheme<'a>(header: &'a str, expected_scheme: &str) -> Option<&'a str> {
+    let (scheme, rest) = header.trim().split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case(expected_scheme) {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() { None } else { Some(token) }
+}
+
 fn extract_basic_client_id(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get(AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Basic ")?
-        .trim();
+    let raw = parse_auth_scheme(headers.get(AUTHORIZATION)?.to_str().ok()?, "basic")?;
     let decoded = B64_STANDARD.decode(raw).ok()?;
     let text = String::from_utf8(decoded).ok()?;
     let (user, _) = text.split_once(':')?;
@@ -1462,6 +1493,43 @@ fn extract_basic_client_id(headers: &HeaderMap) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+pub fn validate_public_url(raw: &str) -> Result<String, AuthError> {
+    let trimmed = raw.trim();
+    let url = Url::parse(trimmed).map_err(|_| {
+        AuthError::InvalidPublicUrl(format!(
+            "'{trimmed}' must be an https:// URL (or http://localhost for local testing)"
+        ))
+    })?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AuthError::InvalidPublicUrl(
+            "must not contain embedded credentials".into(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(AuthError::InvalidPublicUrl(
+            "must not contain a query string or fragment".into(),
+        ));
+    }
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return Err(AuthError::InvalidPublicUrl("missing host".into()));
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") => {}
+        "http" => {
+            return Err(AuthError::InvalidPublicUrl(
+                "http:// is allowed only for loopback hosts; use https:// in production".into(),
+            ));
+        }
+        other => {
+            return Err(AuthError::InvalidPublicUrl(format!(
+                "unsupported scheme '{other}'; use https://"
+            )));
+        }
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
 }
 
 fn extract_origin(raw_url: &str) -> Option<String> {
@@ -1773,5 +1841,81 @@ mod tests {
         assert!(validate_redirect_uri("http://evil.com/callback").is_err());
         assert!(validate_redirect_uri("javascript:alert(1)").is_err());
         assert!(validate_redirect_uri("https://grok.com/cb#frag").is_err());
+    }
+
+    #[test]
+    fn public_url_validation_rejects_bad_urls() {
+        assert_eq!(
+            validate_public_url("https://brain.example.com/").ok(),
+            Some("https://brain.example.com".to_string())
+        );
+        assert_eq!(
+            validate_public_url("http://127.0.0.1:8080/").ok(),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        assert!(validate_public_url("brain.example.com").is_err());
+        assert!(validate_public_url("http://brain.example.com").is_err());
+        assert!(validate_public_url("https://brain.example.com?x=1").is_err());
+        assert!(validate_public_url("https://user:pass@brain.example.com").is_err());
+    }
+
+    #[test]
+    fn auth_scheme_parsing_is_case_insensitive() {
+        assert_eq!(parse_auth_scheme("Bearer abc123", "bearer"), Some("abc123"));
+        assert_eq!(
+            parse_auth_scheme("BEARER   abc123", "bearer"),
+            Some("abc123")
+        );
+        assert_eq!(
+            parse_auth_scheme("basic dGVzdDp4", "basic"),
+            Some("dGVzdDp4")
+        );
+        assert_eq!(parse_auth_scheme("Bearer   ", "bearer"), None);
+        assert_eq!(parse_auth_scheme("Basic dGVzdA==", "bearer"), None);
+    }
+
+    #[test]
+    fn token_info_distinguishes_active_expired_revoked() {
+        let now = unix_now();
+        let active = TokenInfo {
+            label: "a".into(),
+            kind: "static".into(),
+            created_at: now,
+            expires_at: None,
+            revoked: false,
+        };
+        assert_eq!(active.status(), "active");
+        assert!(active.is_active());
+
+        let expired = TokenInfo {
+            expires_at: Some(now - 60),
+            ..active.clone()
+        };
+        assert_eq!(expired.status(), "expired");
+        assert!(!expired.is_active());
+
+        let revoked = TokenInfo {
+            revoked: true,
+            ..active
+        };
+        assert_eq!(revoked.status(), "revoked");
+        assert!(!revoked.is_active());
+    }
+
+    #[tokio::test]
+    async fn consent_page_puts_approve_first_for_enter_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let resp = render_consent_page("Claude", "https://claude.ai/cb", "csrf123", None);
+        let bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024).await?;
+        let html = String::from_utf8(bytes.to_vec())?;
+        let approve_pos = html
+            .find("value=\"approve\"")
+            .ok_or("missing approve button")?;
+        let deny_pos = html.find("value=\"deny\"").ok_or("missing deny button")?;
+        assert!(
+            approve_pos < deny_pos,
+            "approve must precede deny in DOM order so pressing Enter approves"
+        );
+        Ok(())
     }
 }
