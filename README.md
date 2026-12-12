@@ -35,8 +35,8 @@ Every AI app—Claude, ChatGPT, Grok, Claude Code, Codex, OpenCode—traps conte
 **Prebuilt binary (Linux `x86_64`/`arm64`, macOS `arm64`/`x86_64`)** from [GitHub Releases](https://github.com/felipealvarenga/braind/releases):
 
 ```bash
-tar -xzf braind-v0.1.0-<target>.tar.gz
-sudo mv braind-v0.1.0-<target>/braind /usr/local/bin/
+tar -xzf braind-v0.1.1-<target>.tar.gz
+sudo mv braind-v0.1.1-<target>/braind /usr/local/bin/
 ```
 
 **Docker** (multi-arch `linux/amd64` + `linux/arm64`, see [`deploy/docker-compose.yml`](deploy/docker-compose.yml)):
