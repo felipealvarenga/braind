@@ -102,8 +102,12 @@ enum TokenAction {
         /// Human label recorded as `source` on captures (e.g. "vps-1", "laptop").
         label: String,
     },
-    /// List active and revoked tokens.
-    List,
+    /// List tokens (hides expired OAuth access tokens unless `--all` is passed).
+    List {
+        /// Include expired OAuth access tokens.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+    },
     /// Revoke all tokens (static and OAuth) matching a label.
     Revoke { label: String },
 }
@@ -209,6 +213,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             inbox,
         } => {
             let vault = Vault::open(&vault_path, &inbox)?;
+            let schema = vault.detected_schema_path().unwrap_or("none");
+            let overview_index = vault.detected_index_path().unwrap_or("none");
             let index = BrainIndex::open(vault, &db_path)?;
             let auth = AuthStore::open(&db_path, "http://127.0.0.1:8080")?;
             let docs = index.doc_count()?;
@@ -216,15 +222,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let active_tokens = auth
                 .list_tokens()?
                 .into_iter()
-                .filter(|t| !t.revoked)
+                .filter(braind::auth::TokenInfo::is_active)
                 .count();
+            let oauth_clients = auth.approved_client_count()?;
             println!(
-                "vault: {}\ndb: {}\ndocs_indexed: {}\nowner_passphrase_set: {}\nactive_tokens: {}",
+                "vault: {}\ndb: {}\ndocs_indexed: {}\nschema: {}\nindex: {}\nowner_passphrase_set: {}\nactive_tokens: {}\napproved_oauth_clients: {}",
                 vault_path.display(),
                 db_path.display(),
                 docs,
+                schema,
+                overview_index,
                 initialized,
-                active_tokens
+                active_tokens,
+                oauth_clients
             );
         }
     }
@@ -239,14 +249,17 @@ fn handle_token(db_path: &Path, action: TokenAction) -> Result<(), Box<dyn std::
             let token = auth.create_static_token(&label)?;
             println!("{token}");
         }
-        TokenAction::List => {
-            let tokens = auth.list_tokens()?;
+        TokenAction::List { all } => {
+            let tokens: Vec<_> = auth
+                .list_tokens()?
+                .into_iter()
+                .filter(|t| all || !(t.kind == "oauth" && t.is_expired()))
+                .collect();
             if tokens.is_empty() {
                 println!("No tokens.");
             } else {
                 for t in tokens {
-                    let status = if t.revoked { "revoked" } else { "active" };
-                    println!("{}\t{}\t{}", t.label, t.kind, status);
+                    println!("{}\t{}\t{}", t.label, t.kind, t.status());
                 }
             }
         }
@@ -268,6 +281,11 @@ fn default_state_dir() -> PathBuf {
         && !home.trim().is_empty()
     {
         return Path::new(&home).join(".local/state/braind");
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.trim().is_empty()
+    {
+        return Path::new(&local_app_data).join("braind");
     }
     PathBuf::from(".braind")
 }

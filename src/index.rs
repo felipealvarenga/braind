@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -10,9 +10,15 @@ use thiserror::Error;
 use walkdir::WalkDir;
 
 use crate::vault::{
-    MAX_WRITE_BYTES, ReadResult, Vault, VaultError, is_ignored_dir, parse_markdown, path_to_slash,
-    sha256_hex, slug_from_path, slugify, truncate_utf8,
+    INDEX_CANDIDATES, MAX_WRITE_BYTES, ReadResult, Vault, VaultError, is_ignored_dir,
+    parse_markdown, path_to_slash, sha256_hex, slug_from_path, slugify, truncate_utf8,
 };
+
+const STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how",
+    "in", "into", "is", "it", "my", "of", "on", "or", "our", "that", "the", "this", "to", "what",
+    "when", "where", "which", "who", "why", "with", "work", "works",
+];
 
 const SYNC_TTL: Duration = Duration::from_secs(1);
 const MAX_OVERVIEW_INDEX_BYTES: usize = 12_000;
@@ -146,7 +152,7 @@ impl BrainIndex {
         let abs = self.vault.root().join(rel_path);
         let (mtime_ns, size) = match fs::metadata(&abs) {
             Ok(meta) => (
-                fs_mtime_nanos(&meta),
+                system_time_nanos(meta.modified().ok()),
                 i64::try_from(meta.len()).unwrap_or(i64::MAX),
             ),
             Err(_) => (0, i64::try_from(content.len()).unwrap_or(i64::MAX)),
@@ -222,8 +228,9 @@ impl BrainIndex {
         total_indexed: usize,
     ) -> Result<SearchOutput, IndexError> {
         let (index_path, index_content) = if path_prefix.is_none() {
-            let found = ["wiki/index.md", "index.md"]
-                .into_iter()
+            let found = INDEX_CANDIDATES
+                .iter()
+                .copied()
                 .find_map(|cand| self.vault.read_markdown(cand).ok());
             match found {
                 Some(r) => (
@@ -453,7 +460,7 @@ fn scan_vault_changes(
         if meta.len() > max_bytes {
             continue;
         }
-        let mtime_ns = walkdir_mtime_nanos(&meta);
+        let mtime_ns = system_time_nanos(meta.modified().ok());
         let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
         seen.insert(rel_str.clone());
 
@@ -548,24 +555,15 @@ fn strip_wikilink_syntax(raw: &str) -> &str {
         .trim()
 }
 
-fn walkdir_mtime_nanos(meta: &walkdir::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_nanos()).ok())
-        .unwrap_or(0)
-}
-
-fn fs_mtime_nanos(meta: &fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
+fn system_time_nanos(modified: Option<SystemTime>) -> i64 {
+    modified
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_nanos()).ok())
         .unwrap_or(0)
 }
 
 fn extract_query_tokens(query: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
+    let mut raw = Vec::new();
     let mut current = String::new();
     for ch in query.chars() {
         if ch.is_alphanumeric() {
@@ -573,12 +571,19 @@ fn extract_query_tokens(query: &str) -> Vec<String> {
                 current.push(lower);
             }
         } else if !current.is_empty() {
-            tokens.push(std::mem::take(&mut current));
+            raw.push(std::mem::take(&mut current));
         }
     }
     if !current.is_empty() {
-        tokens.push(current);
+        raw.push(current);
     }
+
+    let filtered: Vec<String> = raw
+        .iter()
+        .filter(|tok| !STOPWORDS.contains(&tok.as_str()))
+        .cloned()
+        .collect();
+    let mut tokens = if filtered.is_empty() { raw } else { filtered };
     tokens.truncate(16);
     tokens
 }
@@ -858,6 +863,38 @@ mod tests {
         };
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "wiki/fast.md");
+        Ok(())
+    }
+
+    #[test]
+    fn natural_language_query_ignores_stopwords_when_keywords_exist()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let vault_dir = tmp.path().join("vault");
+        fs::create_dir_all(vault_dir.join("wiki"))?;
+
+        fs::write(
+            vault_dir.join("wiki/oauth.md"),
+            "# OAuth Rotation\n\nRefresh tokens rotate on every exchange.\n",
+        )?;
+        fs::write(
+            vault_dir.join("wiki/noise.md"),
+            "# Misc\n\nHow does this work? What is our plan for how it works?\n",
+        )?;
+
+        let vault = Vault::open(&vault_dir, Path::new("inbox/agent-captures"))?;
+        let index = BrainIndex::open(vault, &tmp.path().join("braind.db"))?;
+
+        let res = index.search(Some("how does oauth refresh work"), None, 5, false)?;
+        let SearchOutput::Matches { hits, .. } = res else {
+            return Err("expected matches".into());
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "wiki/oauth.md");
+
+        // All-stopword queries fall back to raw tokens instead of returning empty.
+        assert_eq!(extract_query_tokens("to be or not"), vec!["not"]);
+        assert_eq!(extract_query_tokens("to be"), vec!["to", "be"]);
         Ok(())
     }
 }
