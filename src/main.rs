@@ -11,6 +11,7 @@ use tracing_subscriber::EnvFilter;
 use braind::auth::AuthStore;
 use braind::index::BrainIndex;
 use braind::mcp::{build_router, serve_stdio};
+use braind::update::{UpdateOutcome, run_update};
 use braind::vault::Vault;
 
 #[derive(Debug, Parser)]
@@ -103,6 +104,17 @@ enum Command {
         /// Vault-relative folder where `capture` writes new inbox notes.
         #[arg(long, env = "BRAIND_INBOX", default_value = "inbox/agent-captures")]
         inbox: PathBuf,
+    },
+
+    /// Self-update braind from GitHub Releases (SHA-256 verified).
+    Update {
+        /// Only check if a newer release is available without modifying the binary.
+        #[arg(long, default_value_t = false)]
+        check: bool,
+
+        /// Install a specific release tag (e.g. "v0.1.4") instead of latest.
+        #[arg(long)]
+        version: Option<String>,
     },
 }
 
@@ -251,6 +263,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 oauth_clients
             );
         }
+
+        Command::Update { check, version } => handle_update(check, version.as_deref()).await?,
     }
 
     Ok(())
@@ -318,6 +332,33 @@ fn handle_oauth(db_path: &Path, action: OauthAction) -> Result<(), Box<dyn std::
             } else {
                 println!("No OAuth client found for '{client_id}'.");
             }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_update(
+    check: bool,
+    version: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match run_update(check, version).await? {
+        UpdateOutcome::UpToDate { current } => {
+            println!("braind {current} is already up to date.");
+        }
+        UpdateOutcome::Available {
+            current,
+            latest,
+            tag,
+        } => {
+            println!(
+                "Update available: {current} -> {latest} ({tag}). Run `braind update` to install."
+            );
+        }
+        UpdateOutcome::Updated { from, to, exe_path } => {
+            println!(
+                "Updated braind {from} -> {to} ({}). Restart your braind service if running.",
+                exe_path.display()
+            );
         }
     }
     Ok(())

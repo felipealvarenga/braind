@@ -35,8 +35,15 @@ Every AI app—Claude, ChatGPT, Grok, Claude Code, Codex, OpenCode—traps conte
 **Prebuilt binary (Linux `x86_64`/`arm64`, macOS `arm64`/`x86_64`)** from [GitHub Releases](https://github.com/felipealvarenga/braind/releases):
 
 ```bash
-tar -xzf braind-v0.1.3-<target>.tar.gz
-sudo mv braind-v0.1.3-<target>/braind /usr/local/bin/
+tar -xzf braind-v0.1.4-<target>.tar.gz
+sudo mv braind-v0.1.4-<target>/braind /usr/local/bin/
+```
+
+Once installed, upgrade in place anytime with:
+
+```bash
+braind update          # or: sudo braind update
+braind update --check  # check without modifying the binary
 ```
 
 **Docker** (multi-arch `linux/amd64` + `linux/arm64`, see [`deploy/docker-compose.yml`](deploy/docker-compose.yml)):
@@ -180,6 +187,7 @@ braind oauth list                                              # list registered
 braind oauth revoke <client_id>                                # revoke tokens and remove an OAuth client
 braind reindex --vault <dir>                                   # rebuild FTS5/link index without touching auth
 braind status --vault <dir>                                    # show docs, schema, index, tokens, OAuth clients
+braind update [--check] [--version <tag>]                      # self-update from GitHub Releases (SHA-256 verified)
 ```
 
 | Env Variable | Flag | Default |

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-13
+
+### Added
+- Built-in `braind update` (and `--check`, `--version <tag>`) self-updater: fetches the matching Linux/macOS release tarball from GitHub Releases, verifies `SHA256SUMS.txt` (fail-closed), extracts in pure Rust, and atomically swaps the executable in place.
+
 ## [0.1.3] - 2026-12-13
 
 ### Added
