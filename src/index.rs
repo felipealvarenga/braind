@@ -99,9 +99,10 @@ pub struct BrainIndex {
 impl BrainIndex {
     pub fn open(vault: Vault, db_path: &Path) -> Result<Self, IndexError> {
         ensure_private_state_dir(db_path).map_err(VaultError::Io)?;
-        let conn = Connection::open(db_path)?;
+        let mut conn = Connection::open(db_path)?;
         configure_connection(&conn)?;
         init_schema(&conn)?;
+        ensure_vault_root_isolated(&mut conn, vault.root())?;
         set_private_file_perms(db_path);
 
         let known_meta = load_existing_meta(&conn)?;
@@ -482,8 +483,47 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             path TEXT NOT NULL,
             PRIMARY KEY (alias_slug, path)
         );
-        CREATE INDEX IF NOT EXISTS idx_doc_aliases_slug ON doc_aliases(alias_slug);",
+        CREATE INDEX IF NOT EXISTS idx_doc_aliases_slug ON doc_aliases(alias_slug);
+
+        CREATE TABLE IF NOT EXISTS index_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
     )
+}
+
+/// Reset derived index tables cleanly whenever `braind.db` is opened against a different vault root,
+/// preventing cross-vault index collisions while preserving all auth tables.
+fn ensure_vault_root_isolated(
+    conn: &mut Connection,
+    vault_root: &Path,
+) -> Result<(), rusqlite::Error> {
+    let current_root = vault_root.to_string_lossy().into_owned();
+    let stored_root: Option<String> = conn
+        .query_row(
+            "SELECT value FROM index_meta WHERE key = 'vault_root'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if stored_root.as_deref() == Some(current_root.as_str()) {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if stored_root.is_some() {
+        tx.execute_batch(
+            "DELETE FROM docs;
+             DELETE FROM docs_fts;
+             DELETE FROM links;
+             DELETE FROM doc_aliases;",
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO index_meta (key, value) VALUES ('vault_root', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![current_root],
+    )?;
+    tx.commit()
 }
 
 fn load_existing_meta(conn: &Connection) -> Result<HashMap<String, (i64, i64)>, rusqlite::Error> {
@@ -1045,6 +1085,47 @@ mod tests {
 
         // Full reindex preserves count cleanly.
         assert_eq!(index.reindex()?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn switching_vault_root_resets_index_without_touching_auth()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let db_path = tmp.path().join("braind.db");
+        let first_vault = tmp.path().join("vault-a");
+        let second_vault = tmp.path().join("vault-b");
+        fs::create_dir_all(&first_vault)?;
+        fs::create_dir_all(&second_vault)?;
+        fs::write(
+            first_vault.join("alpha.md"),
+            "# Alpha\n\nSecret alpha note.\n",
+        )?;
+        fs::write(second_vault.join("beta.md"), "# Beta\n\nFresh beta note.\n")?;
+
+        let auth = crate::auth::AuthStore::open(&db_path, "https://brain.example.com")?;
+        let tok = auth.create_static_token("keep-me")?;
+
+        let idx_first = BrainIndex::open(
+            Vault::open(&first_vault, Path::new("inbox/agent-captures"))?,
+            &db_path,
+        )?;
+        assert_eq!(idx_first.doc_count()?, 1);
+        drop(idx_first);
+
+        // Opening a different vault against the same braind.db clears stale docs from vault-a
+        // while keeping auth tokens intact.
+        let idx_second = BrainIndex::open(
+            Vault::open(&second_vault, Path::new("inbox/agent-captures"))?,
+            &db_path,
+        )?;
+        assert_eq!(idx_second.doc_count()?, 1);
+        let res = idx_second.search(Some("alpha"), None, None, 5, false)?;
+        let SearchOutput::Matches { hits, .. } = res else {
+            return Err("expected matches".into());
+        };
+        assert!(hits.is_empty());
+        assert!(auth.verify_bearer(&tok)?.is_some());
         Ok(())
     }
 }

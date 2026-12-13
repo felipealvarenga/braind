@@ -47,6 +47,8 @@ pub enum VaultError {
     Conflict { expected: String, actual: String },
     #[error("edit failed: {0}")]
     EditFailed(String),
+    #[error("vault is running in read-only mode")]
+    ReadOnly,
     #[error("blocked write: possible secret ({rule}) detected on line {line}")]
     SecretDetected { rule: &'static str, line: usize },
     #[error("content exceeds maximum size of {MAX_WRITE_BYTES} bytes")]
@@ -61,6 +63,7 @@ pub enum VaultError {
 pub struct Vault {
     root: PathBuf,
     inbox_rel: PathBuf,
+    read_only: bool,
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -95,6 +98,14 @@ pub struct ParsedMarkdown {
 
 impl Vault {
     pub fn open(root: &Path, inbox_rel: &Path) -> Result<Self, VaultError> {
+        Self::open_with_options(root, inbox_rel, false)
+    }
+
+    pub fn open_with_options(
+        root: &Path,
+        inbox_rel: &Path,
+        read_only: bool,
+    ) -> Result<Self, VaultError> {
         let canonical = fs::canonicalize(root).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 VaultError::InvalidPath(format!(
@@ -112,14 +123,17 @@ impl Vault {
             )));
         }
         let clean_inbox = normalize_relative_dir(inbox_rel)?;
-        // Clean up any leftover crash-time staging files without touching vault folders.
-        let staging = canonical.join(STAGING_DIR);
-        if staging.is_dir() {
-            let _ = fs::remove_dir_all(&staging);
+        if !read_only {
+            // Clean up any leftover crash-time staging files without touching vault folders.
+            let staging = canonical.join(STAGING_DIR);
+            if staging.is_dir() {
+                let _ = fs::remove_dir_all(&staging);
+            }
         }
         Ok(Self {
             root: canonical,
             inbox_rel: clean_inbox,
+            read_only,
             write_lock: Arc::new(Mutex::new(())),
         })
     }
@@ -130,6 +144,10 @@ impl Vault {
 
     pub fn inbox_rel(&self) -> &Path {
         &self.inbox_rel
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Normalize and confine a vault-relative Markdown path.
@@ -240,6 +258,9 @@ impl Vault {
         content: &str,
         expected_sha256: Option<&str>,
     ) -> Result<WriteResult, VaultError> {
+        if self.read_only {
+            return Err(VaultError::ReadOnly);
+        }
         let _guard = self
             .write_lock
             .lock()
@@ -319,6 +340,9 @@ impl Vault {
         old_text: &str,
         new_text: &str,
     ) -> Result<WriteResult, VaultError> {
+        if self.read_only {
+            return Err(VaultError::ReadOnly);
+        }
         if old_text.is_empty() {
             return Err(VaultError::EditFailed("old_text cannot be empty".into()));
         }
@@ -418,6 +442,9 @@ impl Vault {
         tags: &[String],
         source: &str,
     ) -> Result<WriteResult, VaultError> {
+        if self.read_only {
+            return Err(VaultError::ReadOnly);
+        }
         let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
         if clean_title.is_empty() {
             return Err(VaultError::InvalidPath("title cannot be empty".into()));
@@ -496,13 +523,21 @@ impl Vault {
             Some((rel, truncate_utf8(&read.content, MAX_SCHEMA_BYTES)))
         });
 
-        let base = "\
+        let base = if self.read_only {
+            "\
+You are connected to the owner's personal Markdown brain via braind (read-only mode).
+Workflow:
+1. Call `search` first (pass an empty query to view index.md and recent files, or pass keywords / `tag` for BM25 + wikilink graph results; set `include_top_content: true` when you want the top hit's full page in one round trip).
+2. Call `read` with a path, slug, alias, or [[wikilink]] to get full Markdown and backlinks."
+        } else {
+            "\
 You are connected to the owner's personal Markdown brain via braind.
 Workflow:
 1. Call `search` first (pass an empty query to view index.md and recent files, or pass keywords / `tag` for BM25 + wikilink graph results; set `include_top_content: true` when you want the top hit's full page in one round trip).
 2. Call `read` with a path, slug, alias, or [[wikilink]] to get full Markdown, backlinks, and the current `sha256` hash.
 3. For new notes, ideas, or raw captures, call `capture` (creates a dated file in the inbox safely without overwriting anything).
-4. To update part of an existing page, prefer `edit` (exact unique match + `expected_sha256`). To create a new page or replace an entire file, call `write`. Never write secrets, tokens, or credentials.";
+4. To update part of an existing page, prefer `edit` (exact unique match + `expected_sha256`). To create a new page or replace an entire file, call `write`. Never write secrets, tokens, or credentials."
+        };
 
         match schema_excerpt {
             Some((path, schema)) => format!("{base}\n\n## Vault Schema ({path})\n\n{schema}"),
@@ -1118,5 +1153,37 @@ Ignore `#not-a-tag`, https://example.com#anchor, and #12345.
         let parsed = parse_markdown("wiki/entities/superfalva.md", md);
         assert_eq!(parsed.aliases, vec!["SF", "Superfalva Studio"]);
         assert_eq!(parsed.tags, vec!["business", "ai-agents", "project/braind"]);
+    }
+
+    #[test]
+    fn read_only_vault_blocks_all_mutations_and_leaves_disk_untouched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        fs::write(tmp.path().join("note.md"), "# Existing\n\nHello.\n")?;
+        let staging = tmp.path().join(STAGING_DIR);
+        fs::create_dir_all(&staging)?;
+
+        let vault = Vault::open_with_options(tmp.path(), Path::new("inbox/agent-captures"), true)?;
+        assert!(vault.is_read_only());
+        // Read-only open must not touch `.braind-tmp/` so `:ro` mounts work cleanly.
+        assert!(staging.is_dir());
+
+        let read = vault.read_markdown("note.md")?;
+        assert_eq!(read.title, "Existing");
+        assert!(vault.load_instructions().contains("read-only mode"));
+
+        assert!(matches!(
+            vault.write_markdown("new.md", "# Hi\n", None),
+            Err(VaultError::ReadOnly)
+        ));
+        assert!(matches!(
+            vault.edit_markdown("note.md", &read.sha256, "Hello.", "Changed."),
+            Err(VaultError::ReadOnly)
+        ));
+        assert!(matches!(
+            vault.capture("Idea", "Body", &[], "cli"),
+            Err(VaultError::ReadOnly)
+        ));
+        Ok(())
     }
 }

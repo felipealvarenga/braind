@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use braind::auth::AuthStore;
-use braind::index::BrainIndex;
+use braind::index::{BrainIndex, SearchOutput};
 use braind::mcp::{build_router, serve_stdio};
 use braind::update::{UpdateOutcome, run_update};
 use braind::vault::Vault;
@@ -59,6 +59,10 @@ enum Command {
         /// Disable public OAuth Dynamic Client Registration after pairing your apps.
         #[arg(long, env = "BRAIND_DISABLE_DCR", default_value_t = false)]
         disable_dcr: bool,
+
+        /// Expose only `search` and `read` tools and block all vault writes.
+        #[arg(long, env = "BRAIND_READ_ONLY", default_value_t = false)]
+        read_only: bool,
     },
 
     /// Run locally over stdio MCP (drop-in local tool mode, no HTTP/OAuth needed).
@@ -70,6 +74,36 @@ enum Command {
         /// Vault-relative folder where `capture` writes new inbox notes.
         #[arg(long, env = "BRAIND_INBOX", default_value = "inbox/agent-captures")]
         inbox: PathBuf,
+
+        /// Expose only `search` and `read` tools and block all vault writes.
+        #[arg(long, env = "BRAIND_READ_ONLY", default_value_t = false)]
+        read_only: bool,
+    },
+
+    /// Search a vault directly from the command line (great for quick verification).
+    Search {
+        /// Path to the Markdown vault root directory.
+        #[arg(long, env = "BRAIND_VAULT")]
+        vault: PathBuf,
+
+        /// Keywords to search (omit to view index.md and recent notes).
+        query: Option<String>,
+
+        /// Optional vault-relative path prefix filter.
+        #[arg(long)]
+        path_prefix: Option<String>,
+
+        /// Optional tag filter (with or without leading `#`).
+        #[arg(long)]
+        tag: Option<String>,
+
+        /// Maximum number of results (1-25).
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+
+        /// Print raw JSON output instead of human-readable text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 
     /// Manage static Bearer tokens for CLI and remote terminal agents.
@@ -178,23 +212,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             bind,
             inbox,
             disable_dcr,
+            read_only,
         } => {
             init_tracing(false);
-            let vault = Vault::open(&vault_path, &inbox)?;
+            let vault = Vault::open_with_options(&vault_path, &inbox, read_only)?;
             let index = Arc::new(BrainIndex::open(vault, &db_path)?);
-            let auth = AuthStore::open_with_options(&db_path, &url, !disable_dcr)?;
+            let auth = AuthStore::open_with_mode(&db_path, &url, !disable_dcr, read_only)?;
             let docs = index.doc_count()?;
             let initialized = auth.is_owner_initialized()?;
 
-            tracing::info!(
-                vault = %vault_path.display(),
-                docs,
-                public_url = %auth.public_url(),
-                owner_initialized = initialized,
-                dcr_enabled = !disable_dcr,
-                bind = %bind,
-                "starting braind HTTP MCP server"
-            );
+            print_startup_summary(&auth, docs, initialized, bind);
             if !initialized {
                 tracing::warn!(
                     "owner passphrase not set; OAuth login disabled until `braind init` is run"
@@ -213,11 +240,31 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Stdio {
             vault: vault_path,
             inbox,
+            read_only,
         } => {
             init_tracing(true);
-            let vault = Vault::open(&vault_path, &inbox)?;
+            let vault = Vault::open_with_options(&vault_path, &inbox, read_only)?;
             let index = Arc::new(BrainIndex::open(vault, &db_path)?);
             serve_stdio(index).await?;
+        }
+
+        Command::Search {
+            vault: vault_path,
+            query,
+            path_prefix,
+            tag,
+            limit,
+            json,
+        } => {
+            handle_search(
+                &vault_path,
+                &db_path,
+                query.as_deref(),
+                path_prefix.as_deref(),
+                tag.as_deref(),
+                limit,
+                json,
+            )?;
         }
 
         Command::Token { action } => handle_token(&db_path, action)?,
@@ -237,32 +284,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Status {
             vault: vault_path,
             inbox,
-        } => {
-            let vault = Vault::open(&vault_path, &inbox)?;
-            let schema = vault.detected_schema_path().unwrap_or("none");
-            let overview_index = vault.detected_index_path().unwrap_or("none");
-            let index = BrainIndex::open(vault, &db_path)?;
-            let auth = AuthStore::open(&db_path, "http://127.0.0.1:8080")?;
-            let docs = index.doc_count()?;
-            let initialized = auth.is_owner_initialized()?;
-            let active_tokens = auth
-                .list_tokens()?
-                .into_iter()
-                .filter(braind::auth::TokenInfo::is_active)
-                .count();
-            let oauth_clients = auth.approved_client_count()?;
-            println!(
-                "vault: {}\ndb: {}\ndocs_indexed: {}\nschema: {}\nindex: {}\nowner_passphrase_set: {}\nactive_tokens: {}\napproved_oauth_clients: {}",
-                vault_path.display(),
-                db_path.display(),
-                docs,
-                schema,
-                overview_index,
-                initialized,
-                active_tokens,
-                oauth_clients
-            );
-        }
+        } => handle_status(&vault_path, &inbox, &db_path)?,
 
         Command::Update { check, version } => handle_update(check, version.as_deref()).await?,
     }
@@ -361,6 +383,116 @@ async fn handle_update(
             );
         }
     }
+    Ok(())
+}
+
+fn print_startup_summary(auth: &AuthStore, docs: usize, initialized: bool, bind: SocketAddr) {
+    let mode = if auth.is_read_only() {
+        "read-only (search, read)"
+    } else {
+        "read-write (search, read, capture, edit, write)"
+    };
+    let owner = if initialized {
+        "configured"
+    } else {
+        "not set (run `braind init` for OAuth login)"
+    };
+    let dcr = if auth.dcr_enabled() {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    eprintln!(
+        "\nbraind v{}\n  Vault indexed:  {docs} notes\n  Access mode:    {mode}\n  Owner login:    {owner}\n  OAuth DCR:      {dcr}\n  Listening on:   http://{bind}\n  MCP endpoint:   {}/mcp\n",
+        env!("CARGO_PKG_VERSION"),
+        auth.public_url(),
+    );
+}
+
+fn handle_search(
+    vault_path: &Path,
+    db_path: &Path,
+    query: Option<&str>,
+    path_prefix: Option<&str>,
+    tag: Option<&str>,
+    limit: usize,
+    as_json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault = Vault::open_with_options(vault_path, Path::new("inbox/agent-captures"), true)?;
+    let index = BrainIndex::open(vault, db_path)?;
+    let result = index.search(query, path_prefix, tag, limit, false)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    match result {
+        SearchOutput::Matches {
+            hits,
+            related_links,
+            total_indexed,
+            ..
+        } => {
+            if hits.is_empty() {
+                println!("No matches ({total_indexed} notes indexed).");
+            } else {
+                for (i, hit) in hits.iter().enumerate() {
+                    println!("{}. {}  ({})", i + 1, hit.title, hit.path);
+                    if !hit.snippet.trim().is_empty() {
+                        println!("   {}", hit.snippet.replace('\n', " "));
+                    }
+                }
+                if !related_links.is_empty() {
+                    println!("\nRelated links: {}", related_links.join(", "));
+                }
+            }
+        }
+        SearchOutput::Overview {
+            total_indexed,
+            index_path,
+            recent,
+            ..
+        } => {
+            println!("Indexed notes: {total_indexed}");
+            if let Some(path) = index_path {
+                println!("Overview index: {path}");
+            }
+            for doc in recent {
+                println!("- {}  ({})", doc.title, doc.path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_status(
+    vault_path: &Path,
+    inbox: &Path,
+    db_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault = Vault::open_with_options(vault_path, inbox, true)?;
+    let schema = vault.detected_schema_path().unwrap_or("none");
+    let overview_index = vault.detected_index_path().unwrap_or("none");
+    let index = BrainIndex::open(vault, db_path)?;
+    let auth = AuthStore::open(db_path, "http://127.0.0.1:8080")?;
+    let docs = index.doc_count()?;
+    let initialized = auth.is_owner_initialized()?;
+    let active_tokens = auth
+        .list_tokens()?
+        .into_iter()
+        .filter(braind::auth::TokenInfo::is_active)
+        .count();
+    let oauth_clients = auth.approved_client_count()?;
+    println!(
+        "vault: {}\ndb: {}\ndocs_indexed: {}\nschema: {}\nindex: {}\nowner_passphrase_set: {}\nactive_tokens: {}\napproved_oauth_clients: {}",
+        vault_path.display(),
+        db_path.display(),
+        docs,
+        schema,
+        overview_index,
+        initialized,
+        active_tokens,
+        oauth_clients
+    );
     Ok(())
 }
 

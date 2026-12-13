@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-13
+
+### Added
+- `--read-only` (`BRAIND_READ_ONLY`) mode for both `serve` and `stdio`: advertises only `search` and `read`, enforces read-only server-side, updates OAuth consent wording, and skips `.braind-tmp/` cleanup so Docker `:ro` vault mounts work cleanly.
+- `braind search --vault <dir> [query]` CLI command for instant local verification without configuring an MCP client.
+- Crisp startup summary banner on `braind serve` showing indexed note count, access mode, owner login state, OAuth DCR state, and MCP endpoint URL.
+- One-line POSIX installer (`install.sh`) with SHA-256 verification and realistic starter vault (`examples/vault/`).
+- Turnkey `deploy/docker-compose.yml` + `deploy/.env.example` bundling Caddy for automatic HTTPS.
+
+### Fixed
+- Derived index tables (`docs`, `docs_fts`, `links`, `doc_aliases`) now track the canonical vault root in `index_meta` and reset automatically when opening `braind.db` against a different `--vault` directory, preventing cross-vault index collisions while preserving auth tables.
+
 ## [0.1.4] - 2026-12-13
 
 ### Added

@@ -86,10 +86,13 @@ pub struct EditArgs {
 #[tool_router]
 impl BrainServer {
     pub fn new(index: Arc<BrainIndex>) -> Self {
-        Self {
-            index,
-            tool_router: Self::tool_router(),
+        let mut tool_router = Self::tool_router();
+        if index.vault().is_read_only() {
+            tool_router.remove_route("capture");
+            tool_router.remove_route("write");
+            tool_router.remove_route("edit");
         }
+        Self { index, tool_router }
     }
 
     #[tool(
