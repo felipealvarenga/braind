@@ -12,6 +12,8 @@ Environment=BRAIND_VAULT=/var/lib/braind/vault
 Environment=BRAIND_STATE=/var/lib/braind/state
 Environment=BRAIND_URL=https://brain.example.com
 Environment=BRAIND_BIND=127.0.0.1:8080
+# Uncomment to expose only search and read tools:
+# Environment=BRAIND_READ_ONLY=true
 # Uncomment after pairing your OAuth apps (Grok, Claude, ChatGPT):
 # Environment=BRAIND_DISABLE_DCR=true
 Environment=RUST_LOG=info

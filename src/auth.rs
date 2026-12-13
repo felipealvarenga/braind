@@ -156,6 +156,7 @@ pub struct AuthStore {
     public_url: String,
     public_origin: Option<String>,
     dcr_enabled: bool,
+    read_only: bool,
     token_cache: Arc<RwLock<HashMap<String, CachedToken>>>,
     dcr_hits: Arc<Mutex<VecDeque<Instant>>>,
 }
@@ -169,6 +170,15 @@ impl AuthStore {
         db_path: &Path,
         public_url: &str,
         dcr_enabled: bool,
+    ) -> Result<Self, AuthError> {
+        Self::open_with_mode(db_path, public_url, dcr_enabled, false)
+    }
+
+    pub fn open_with_mode(
+        db_path: &Path,
+        public_url: &str,
+        dcr_enabled: bool,
+        read_only: bool,
     ) -> Result<Self, AuthError> {
         let trimmed_url = validate_public_url(public_url)?;
         ensure_private_state_dir(db_path)?;
@@ -185,6 +195,7 @@ impl AuthStore {
             public_url: trimmed_url,
             public_origin,
             dcr_enabled,
+            read_only,
             token_cache: Arc::new(RwLock::new(HashMap::new())),
             dcr_hits: Arc::new(Mutex::new(VecDeque::new())),
         })
@@ -196,6 +207,10 @@ impl AuthStore {
 
     pub fn dcr_enabled(&self) -> bool {
         self.dcr_enabled
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn set_owner_passphrase(&self, passphrase: &str) -> Result<(), AuthError> {
@@ -1160,7 +1175,7 @@ pub async fn oauth_authorize_get(
         );
     };
 
-    render_consent_page(&client_name, redirect_uri, &csrf, None)
+    render_consent_page(&client_name, redirect_uri, &csrf, auth.is_read_only(), None)
 }
 
 pub async fn oauth_authorize_post(
@@ -1240,6 +1255,7 @@ pub async fn oauth_authorize_post(
                 &pending.client_name,
                 &pending.redirect_uri,
                 &fresh_csrf,
+                auth.is_read_only(),
                 Some("Invalid passphrase."),
             ),
             Ok(Ok(None)) => rate_limited_html(),
@@ -1441,12 +1457,19 @@ fn render_consent_page(
     client_name: &str,
     redirect_uri: &str,
     csrf: &str,
+    read_only: bool,
     error: Option<&str>,
 ) -> Response {
     let host = Url::parse(redirect_uri)
         .ok()
         .and_then(|u| u.host_str().map(ToString::to_string))
         .unwrap_or_else(|| redirect_uri.to_string());
+
+    let access_desc = if read_only {
+        "read-only access"
+    } else {
+        "read and write access"
+    };
 
     let err_html = error.map_or_else(String::new, |msg| {
         format!("<p class=\"err\">{}</p>", html_escape(msg))
@@ -1476,7 +1499,7 @@ fn render_consent_page(
 <body>
 <main>
   <h1>Authorize braind</h1>
-  <p><strong>{}</strong> (<code>{}</code>) wants read and write access to your personal Markdown brain.</p>
+  <p><strong>{}</strong> (<code>{}</code>) wants {access_desc} to your personal Markdown brain.</p>
   {err_html}
   <form method=\"post\" action=\"/oauth/authorize\">
     <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">
@@ -1975,7 +1998,7 @@ mod tests {
     #[tokio::test]
     async fn consent_page_puts_approve_first_for_enter_key()
     -> Result<(), Box<dyn std::error::Error>> {
-        let resp = render_consent_page("Claude", "https://claude.ai/cb", "csrf123", None);
+        let resp = render_consent_page("Claude", "https://claude.ai/cb", "csrf123", false, None);
         let bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024).await?;
         let html = String::from_utf8(bytes.to_vec())?;
         let approve_pos = html
@@ -1986,6 +2009,12 @@ mod tests {
             approve_pos < deny_pos,
             "approve must precede deny in DOM order so pressing Enter approves"
         );
+        assert!(html.contains("read and write access"));
+
+        let ro_resp = render_consent_page("Claude", "https://claude.ai/cb", "csrf123", true, None);
+        let ro_bytes = axum::body::to_bytes(ro_resp.into_body(), 32 * 1024).await?;
+        let ro_html = String::from_utf8(ro_bytes.to_vec())?;
+        assert!(ro_html.contains("read-only access"));
         Ok(())
     }
 

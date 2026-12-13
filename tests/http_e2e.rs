@@ -745,3 +745,79 @@ async fn mcp_tools_end_to_end_with_static_bearer_token() {
         .unwrap();
     assert_eq!(revoked.status(), 401);
 }
+
+#[tokio::test]
+async fn read_only_server_exposes_only_search_and_read() {
+    let tmp = TempDir::new().unwrap();
+    let vault_dir = tmp.path().join("vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+    fs::write(
+        vault_dir.join("atlas.md"),
+        "---\ntitle: Atlas\ntags: [launch]\n---\n\nMoved to September 12.\n",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let db_path = tmp.path().join("braind.db");
+
+    let vault =
+        Vault::open_with_options(&vault_dir, Path::new("inbox/agent-captures"), true).unwrap();
+    let index = Arc::new(BrainIndex::open(vault, &db_path).unwrap());
+    let auth = AuthStore::open_with_mode(&db_path, &base_url, false, true).unwrap();
+    let token = auth.create_static_token("ro-client").unwrap();
+
+    let cancel = CancellationToken::new();
+    let router = build_router(&index, auth, cancel.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let mcp_url = format!("{base_url}/mcp");
+
+    let tools = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"search"));
+    assert!(names.contains(&"read"));
+
+    // Calling a hidden write tool directly must be rejected.
+    let write_attempt = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "write",
+                "arguments": {
+                    "path": "hack.md",
+                    "content": "# Nope\n"
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        write_attempt.get("error").is_some() || write_attempt["result"]["isError"] == true,
+        "write call must fail in read-only mode: {write_attempt}"
+    );
+    assert!(!vault_dir.join("hack.md").exists());
+
+    cancel.cancel();
+}
