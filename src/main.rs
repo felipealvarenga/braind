@@ -77,10 +77,21 @@ enum Command {
         action: TokenAction,
     },
 
-    /// Pre-register an OAuth client manually (useful if a client UI does not use Dynamic Client Registration).
+    /// Manage OAuth 2.1 clients (add, list, revoke).
     Oauth {
         #[command(subcommand)]
         action: OauthAction,
+    },
+
+    /// Rebuild the derived FTS5 + wikilink index without touching auth state.
+    Reindex {
+        /// Path to the Markdown vault root directory.
+        #[arg(long, env = "BRAIND_VAULT")]
+        vault: PathBuf,
+
+        /// Vault-relative folder where `capture` writes new inbox notes.
+        #[arg(long, env = "BRAIND_INBOX", default_value = "inbox/agent-captures")]
+        inbox: PathBuf,
     },
 
     /// Show indexed document count and auth summary.
@@ -122,6 +133,10 @@ enum OauthAction {
         #[arg(long = "redirect-uri", required = true)]
         redirect_uris: Vec<String>,
     },
+    /// List registered OAuth 2.1 clients.
+    List,
+    /// Revoke all tokens for an OAuth client and remove its registration.
+    Revoke { client_id: String },
 }
 
 #[tokio::main]
@@ -195,17 +210,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
         Command::Token { action } => handle_token(&db_path, action)?,
 
-        Command::Oauth { action } => {
-            let auth = AuthStore::open(&db_path, "http://127.0.0.1:8080")?;
-            match action {
-                OauthAction::AddClient {
-                    name,
-                    redirect_uris,
-                } => {
-                    let client = auth.register_client_manual(Some(&name), &redirect_uris)?;
-                    println!("{}", serde_json::to_string_pretty(&client)?);
-                }
-            }
+        Command::Oauth { action } => handle_oauth(&db_path, action)?,
+
+        Command::Reindex {
+            vault: vault_path,
+            inbox,
+        } => {
+            let vault = Vault::open(&vault_path, &inbox)?;
+            let index = BrainIndex::open(vault, &db_path)?;
+            let count = index.reindex()?;
+            println!("Reindexed {count} document(s) in {}", db_path.display());
         }
 
         Command::Status {
@@ -266,6 +280,44 @@ fn handle_token(db_path: &Path, action: TokenAction) -> Result<(), Box<dyn std::
         TokenAction::Revoke { label } => {
             let count = auth.revoke_by_label(&label)?;
             println!("Revoked {count} token(s) for '{label}'.");
+        }
+    }
+    Ok(())
+}
+
+fn handle_oauth(db_path: &Path, action: OauthAction) -> Result<(), Box<dyn std::error::Error>> {
+    let auth = AuthStore::open(db_path, "http://127.0.0.1:8080")?;
+    match action {
+        OauthAction::AddClient {
+            name,
+            redirect_uris,
+        } => {
+            let client = auth.register_client_manual(Some(&name), &redirect_uris)?;
+            println!("{}", serde_json::to_string_pretty(&client)?);
+        }
+        OauthAction::List => {
+            let clients = auth.list_oauth_clients()?;
+            if clients.is_empty() {
+                println!("No OAuth clients.");
+            } else {
+                for c in clients {
+                    let state = if c.approved { "approved" } else { "pending" };
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        c.client_id,
+                        c.client_name,
+                        state,
+                        c.redirect_uris.join(",")
+                    );
+                }
+            }
+        }
+        OauthAction::Revoke { client_id } => {
+            if auth.revoke_oauth_client(&client_id)? {
+                println!("Revoked and removed OAuth client '{client_id}'.");
+            } else {
+                println!("No OAuth client found for '{client_id}'.");
+            }
         }
     }
     Ok(())

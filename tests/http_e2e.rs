@@ -361,8 +361,9 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
     let access2 = rotated["access_token"].as_str().unwrap().to_string();
     assert_ne!(access1, access2);
 
-    // 11. Replaying old refresh token revokes the client's active tokens.
-    let replay = client
+    // 11. Immediate concurrent retry of old refresh token within grace window returns 400
+    // without revoking the newly issued access2 token.
+    let retry = client
         .post(format!("{}/oauth/token", srv.base_url))
         .form(&[
             ("grant_type", "refresh_token"),
@@ -372,16 +373,28 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
         .send()
         .await
         .unwrap();
-    assert_eq!(replay.status(), 400);
+    assert_eq!(retry.status(), 400);
 
-    let after_replay = client
+    let during_grace = client
         .post(format!("{}/mcp", srv.base_url))
         .header("Authorization", format!("Bearer {access2}"))
+        .header("Accept", "application/json, text/event-stream")
         .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(after_replay.status(), 401);
+    assert_eq!(during_grace.status(), 200);
+
+    // 12. Revoking the OAuth client immediately revokes access2 and removes registration.
+    assert!(srv.auth.revoke_oauth_client(&client_id).unwrap());
+    let after_revoke = client
+        .post(format!("{}/mcp", srv.base_url))
+        .header("Authorization", format!("Bearer {access2}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), 401);
 }
 
 #[tokio::test]
@@ -402,7 +415,7 @@ async fn mcp_tools_end_to_end_with_static_bearer_token() {
         .unwrap();
     assert_eq!(health, json!({"status": "ok"}));
 
-    // 1. tools/list returns exactly our 4 tools.
+    // 1. tools/list returns exactly our 5 tools.
     let tools = mcp_post(
         &client,
         &mcp_url,
@@ -416,8 +429,8 @@ async fn mcp_tools_end_to_end_with_static_bearer_token() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 4);
-    for expected in ["search", "read", "capture", "write"] {
+    assert_eq!(names.len(), 5);
+    for expected in ["search", "read", "capture", "write", "edit"] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
 
@@ -646,6 +659,60 @@ async fn mcp_tools_end_to_end_with_static_bearer_token() {
     )
     .await;
     assert_ne!(updated["result"]["isError"], true);
+    let updated_json: Value =
+        serde_json::from_str(updated["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let sha_v2 = updated_json["sha256"].as_str().unwrap().to_string();
+
+    // 6b. Surgical `edit` replaces one exact unique snippet and updates the FTS index.
+    let edited = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 115,
+            "method": "tools/call",
+            "params": {
+                "name": "edit",
+                "arguments": {
+                    "path": "wiki/concepts/new-note.md",
+                    "expected_sha256": sha_v2,
+                    "old_text": "V2.",
+                    "new_text": "V3 surgical edit."
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(edited["result"]["isError"], true);
+
+    let search_edited = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 116,
+            "method": "tools/call",
+            "params": {
+                "name": "search",
+                "arguments": {
+                    "query": "surgical"
+                }
+            }
+        }),
+    )
+    .await;
+    let search_edited_json: Value = serde_json::from_str(
+        search_edited["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        search_edited_json["hits"][0]["path"],
+        "wiki/concepts/new-note.md"
+    );
 
     let escape = mcp_post(
         &client,

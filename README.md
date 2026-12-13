@@ -26,17 +26,17 @@ Every AI app—Claude, ChatGPT, Grok, Claude Code, Codex, OpenCode—traps conte
 
 - **Connect mobile & web AI apps directly:** Built-in single-owner **OAuth 2.1 + PKCE + Dynamic Client Registration** (plus rotating refresh tokens). No Auth0, no Keycloak, no cloud SaaS.
 - **Connect terminal agents in one command:** Static per-client Bearer tokens (`braind token create`) over HTTPS, or drop-in local `stdio` mode with the exact same engine.
-- **Smart retrieval without embeddings or vector DBs:** Bundled SQLite FTS5 (BM25-weighted across titles, tags, headings, bodies; diacritic-insensitive; stopword-aware for natural-language LLM queries) + 1-hop `[[wikilink]]` backlink graph + dynamic MCP `instructions` loaded from your vault's `SCHEMA.md`.
-- **Safe for concurrent AI writes:** `sha256` optimistic concurrency on overwrites, atomic temp-file staging in `.braind-tmp/`, strict vault path/symlink confinement, built-in secret scanner, and no delete tool.
-- **Zero daemon fragility:** Lazy stat-sync checks file metadata on demand—no flaky OS file watcher threads, and external sync tools (`git`, Syncthing, Obsidian Sync) work seamlessly alongside it.
+- **Smart retrieval without embeddings or vector DBs:** Bundled SQLite FTS5 (BM25-weighted across titles, aliases, tags, headings, bodies; diacritic-insensitive; stopword-aware for natural-language LLM queries) + 1-hop `[[wikilink]]` backlink graph + inline Obsidian `#tags` & YAML `aliases` + dynamic MCP `instructions` loaded from your vault's `SCHEMA.md`.
+- **Safe for concurrent AI writes:** `sha256` optimistic concurrency on overwrites and surgical `edit`s, atomic temp-file staging in `.braind-tmp/`, strict vault path/symlink confinement, built-in secret scanner, and no delete tool.
+- **Zero daemon fragility:** Lock-free lazy stat-sync checks file metadata on demand—no flaky OS file watcher threads, and external sync tools (`git`, Syncthing, Obsidian Sync) work seamlessly alongside it.
 
 ## Install
 
 **Prebuilt binary (Linux `x86_64`/`arm64`, macOS `arm64`/`x86_64`)** from [GitHub Releases](https://github.com/felipealvarenga/braind/releases):
 
 ```bash
-tar -xzf braind-v0.1.1-<target>.tar.gz
-sudo mv braind-v0.1.1-<target>/braind /usr/local/bin/
+tar -xzf braind-v0.1.3-<target>.tar.gz
+sudo mv braind-v0.1.3-<target>/braind /usr/local/bin/
 ```
 
 **Docker** (multi-arch `linux/amd64` + `linux/arm64`, see [`deploy/docker-compose.yml`](deploy/docker-compose.yml)):
@@ -144,10 +144,11 @@ braind token create laptop
 
 | Tool | Purpose |
 | --- | --- |
-| `search` | BM25 full-text search across titles, tags, headings, and bodies + 1-hop `[[wikilink]]` neighbors. Empty query returns `index.md` + recent pages; set `include_top_content: true` for 1-round-trip recall. |
-| `read` | Read a page by path, slug, or `[[wikilink]]`. Returns Markdown, `sha256`, outbound `[[wikilinks]]`, and backlinks. |
+| `search` | BM25 full-text search across titles, aliases, tags, headings, and bodies + 1-hop `[[wikilink]]` neighbors, with optional `path_prefix` and `tag` filters. Empty query returns `index.md` + recent pages; set `include_top_content: true` for 1-round-trip recall. |
+| `read` | Read a page by path, slug, YAML alias, or `[[wikilink]]`. Returns Markdown, `sha256`, outbound `[[wikilinks]]`, and backlinks. |
 | `capture` | Append-only dated note in `inbox/agent-captures/` (configurable via `--inbox`) with YAML frontmatter and `source` stamped from auth identity. |
-| `write` | Create or atomically update any `.md` page. Overwriting an existing page requires `expected_sha256` from `read`. Never deletes files. |
+| `edit` | Surgically replace one exact unique `old_text` snippet with `new_text` (requires `expected_sha256` from `read`). Preferred over `write` for partial updates; blocks secrets. |
+| `write` | Create a new `.md` page or atomically replace an entire existing page (requires `expected_sha256` from `read`). Never deletes files. |
 
 ## Vault Conventions
 
@@ -175,6 +176,9 @@ braind token create <label>                                    # mint a static B
 braind token list [--all]                                      # list tokens (--all includes expired OAuth)
 braind token revoke <label>                                    # revoke static & OAuth tokens by label
 braind oauth add-client <name> --redirect-uri <url>            # manually register an OAuth client
+braind oauth list                                              # list registered OAuth 2.1 clients
+braind oauth revoke <client_id>                                # revoke tokens and remove an OAuth client
+braind reindex --vault <dir>                                   # rebuild FTS5/link index without touching auth
 braind status --vault <dir>                                    # show docs, schema, index, tokens, OAuth clients
 ```
 

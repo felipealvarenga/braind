@@ -121,17 +121,32 @@ impl BrainIndex {
         &self.vault
     }
 
-    /// Re-scan vault file metadata against in-memory cache and touch SQLite only when files changed.
+    /// Re-scan vault file metadata lock-free against a snapshot and touch SQLite only when files changed.
     pub fn sync(&self, force: bool) -> Result<usize, IndexError> {
-        let mut guard = self.inner.lock().map_err(|_| IndexError::LockPoisoned)?;
-        if !force
-            && let Some(last) = guard.last_sync
-            && last.elapsed() < SYNC_TTL
-        {
-            return Ok(guard.known_meta.len());
-        }
+        let known_snapshot = {
+            let guard = self.inner.lock().map_err(|_| IndexError::LockPoisoned)?;
+            if !force
+                && let Some(last) = guard.last_sync
+                && last.elapsed() < SYNC_TTL
+            {
+                return Ok(guard.known_meta.len());
+            }
+            guard.known_meta.clone()
+        };
 
-        let (to_upsert, to_delete) = scan_vault_changes(self.vault.root(), &guard.known_meta);
+        let (raw_upsert, raw_delete) = scan_vault_changes(self.vault.root(), &known_snapshot);
+
+        let mut guard = self.inner.lock().map_err(|_| IndexError::LockPoisoned)?;
+        let to_delete: Vec<String> = raw_delete
+            .into_iter()
+            .filter(|del| guard.known_meta.get(del) == known_snapshot.get(del))
+            .collect();
+        let to_upsert: Vec<PendingUpsert> = raw_upsert
+            .into_iter()
+            .filter(|(rel_str, mtime_ns, size, _)| {
+                guard.known_meta.get(rel_str) != Some(&(*mtime_ns, *size))
+            })
+            .collect();
 
         if !to_upsert.is_empty() || !to_delete.is_empty() {
             apply_index_changes(&mut guard.conn, &to_upsert, &to_delete)?;
@@ -145,6 +160,24 @@ impl BrainIndex {
 
         guard.last_sync = Some(Instant::now());
         Ok(guard.known_meta.len())
+    }
+
+    /// Drop and rebuild only the derived Markdown index tables (preserving all auth tables).
+    pub fn reindex(&self) -> Result<usize, IndexError> {
+        {
+            let mut guard = self.inner.lock().map_err(|_| IndexError::LockPoisoned)?;
+            let tx = guard.conn.transaction()?;
+            tx.execute_batch(
+                "DELETE FROM docs;
+                 DELETE FROM docs_fts;
+                 DELETE FROM links;
+                 DELETE FROM doc_aliases;",
+            )?;
+            tx.commit()?;
+            guard.known_meta.clear();
+            guard.last_sync = None;
+        }
+        self.sync(true)
     }
 
     /// Incremental single-file upsert immediately after `capture` or `write` (no full vault walk).
@@ -172,6 +205,7 @@ impl BrainIndex {
         &self,
         query: Option<&str>,
         path_prefix: Option<&str>,
+        tag: Option<&str>,
         limit: usize,
         include_top_content: bool,
     ) -> Result<SearchOutput, IndexError> {
@@ -181,24 +215,49 @@ impl BrainIndex {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_start_matches('/').to_string());
+        let clean_tag = tag
+            .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
 
         let q = query.map_or("", str::trim);
         if q.is_empty() {
-            return self.overview(clean_prefix.as_deref(), limit, total_indexed);
+            return self.overview(
+                clean_prefix.as_deref(),
+                clean_tag.as_deref(),
+                limit,
+                total_indexed,
+            );
         }
 
         let tokens = extract_query_tokens(q);
         if tokens.is_empty() {
-            return self.overview(clean_prefix.as_deref(), limit, total_indexed);
+            return self.overview(
+                clean_prefix.as_deref(),
+                clean_tag.as_deref(),
+                limit,
+                total_indexed,
+            );
         }
 
         let (hits, related_links) = {
             let guard = self.inner.lock().map_err(|_| IndexError::LockPoisoned)?;
             let and_query = build_fts_query(&tokens, " AND ");
-            let mut hits = run_fts_query(&guard.conn, &and_query, clean_prefix.as_deref(), limit)?;
+            let mut hits = run_fts_query(
+                &guard.conn,
+                &and_query,
+                clean_prefix.as_deref(),
+                clean_tag.as_deref(),
+                limit,
+            )?;
             if hits.is_empty() && tokens.len() > 1 {
                 let or_query = build_fts_query(&tokens, " OR ");
-                hits = run_fts_query(&guard.conn, &or_query, clean_prefix.as_deref(), limit)?;
+                hits = run_fts_query(
+                    &guard.conn,
+                    &or_query,
+                    clean_prefix.as_deref(),
+                    clean_tag.as_deref(),
+                    limit,
+                )?;
             }
             let related = collect_related_links(&guard.conn, &hits, 10)?;
             (hits, related)
@@ -224,10 +283,11 @@ impl BrainIndex {
     fn overview(
         &self,
         path_prefix: Option<&str>,
+        tag: Option<&str>,
         limit: usize,
         total_indexed: usize,
     ) -> Result<SearchOutput, IndexError> {
-        let (index_path, index_content) = if path_prefix.is_none() {
+        let (index_path, index_content) = if path_prefix.is_none() && tag.is_none() {
             let found = INDEX_CANDIDATES
                 .iter()
                 .copied()
@@ -244,7 +304,7 @@ impl BrainIndex {
         };
 
         let guard = self.inner.lock().map_err(|_| IndexError::LockPoisoned)?;
-        let recent = load_recent_docs(&guard.conn, path_prefix, limit)?;
+        let recent = load_recent_docs(&guard.conn, path_prefix, tag, limit)?;
 
         Ok(SearchOutput::Overview {
             total_indexed,
@@ -311,7 +371,22 @@ impl BrainIndex {
                 |row| row.get(0),
             )
             .optional()?;
-        matched.ok_or_else(|| IndexError::Vault(VaultError::NotFound(raw.to_string())))
+        if let Some(path) = matched {
+            return Ok(path);
+        }
+        let alias_matched: Option<String> = guard
+            .conn
+            .query_row(
+                "SELECT d.path FROM doc_aliases a
+                 JOIN docs d ON d.path = a.path
+                 WHERE a.alias_slug = ?1
+                 ORDER BY d.is_wiki DESC, d.path ASC
+                 LIMIT 1",
+                params![slug],
+                |row| row.get(0),
+            )
+            .optional()?;
+        alias_matched.ok_or_else(|| IndexError::Vault(VaultError::NotFound(raw.to_string())))
     }
 
     pub fn doc_count(&self) -> Result<usize, IndexError> {
@@ -353,15 +428,20 @@ pub fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
 }
 
 fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
-    // Migrate away from older schema that duplicated `body` inside `docs`.
-    let has_legacy_body: bool = conn
+    // Migrate away from older schemas cleanly by rebuilding derived index tables only.
+    let cols: Vec<String> = conn
         .prepare("PRAGMA table_info(docs)")?
         .query_map([], |row| row.get::<_, String>(1))?
         .flatten()
-        .any(|col| col == "body");
-    if has_legacy_body {
+        .collect();
+    if !cols.is_empty()
+        && (cols.iter().any(|c| c == "body") || !cols.iter().any(|c| c == "aliases"))
+    {
         conn.execute_batch(
-            "DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS docs_fts; DROP TABLE IF EXISTS links;",
+            "DROP TABLE IF EXISTS docs;
+             DROP TABLE IF EXISTS docs_fts;
+             DROP TABLE IF EXISTS links;
+             DROP TABLE IF EXISTS doc_aliases;",
         )?;
     }
 
@@ -370,6 +450,7 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             path TEXT PRIMARY KEY,
             slug TEXT NOT NULL,
             title TEXT NOT NULL,
+            aliases TEXT NOT NULL DEFAULT '',
             tags TEXT NOT NULL,
             headings TEXT NOT NULL,
             sha256 TEXT NOT NULL,
@@ -394,7 +475,14 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             to_slug TEXT NOT NULL,
             PRIMARY KEY (from_path, to_slug)
         );
-        CREATE INDEX IF NOT EXISTS idx_links_to_slug ON links(to_slug);",
+        CREATE INDEX IF NOT EXISTS idx_links_to_slug ON links(to_slug);
+
+        CREATE TABLE IF NOT EXISTS doc_aliases (
+            alias_slug TEXT NOT NULL,
+            path TEXT NOT NULL,
+            PRIMARY KEY (alias_slug, path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_doc_aliases_slug ON doc_aliases(alias_slug);",
     )
 }
 
@@ -490,21 +578,29 @@ fn apply_index_changes(
         tx.execute("DELETE FROM docs WHERE path = ?1", params![del_path])?;
         tx.execute("DELETE FROM docs_fts WHERE path = ?1", params![del_path])?;
         tx.execute("DELETE FROM links WHERE from_path = ?1", params![del_path])?;
+        tx.execute("DELETE FROM doc_aliases WHERE path = ?1", params![del_path])?;
     }
     for (rel_str, mtime_ns, size, content) in to_upsert {
         let parsed = parse_markdown(rel_str, content);
         let slug = slug_from_path(rel_str);
+        let aliases_str = parsed.aliases.join(" ");
+        let fts_title = if aliases_str.is_empty() {
+            parsed.title.clone()
+        } else {
+            format!("{} {aliases_str}", parsed.title)
+        };
         let tags_str = parsed.tags.join(" ");
         let headings_str = parsed.headings.join("\n");
         let sha = sha256_hex(content.as_bytes());
         let is_wiki = i64::from(rel_str.starts_with("wiki/"));
 
         tx.execute(
-            "INSERT INTO docs (path, slug, title, tags, headings, sha256, mtime_ns, size, is_wiki)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO docs (path, slug, title, aliases, tags, headings, sha256, mtime_ns, size, is_wiki)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(path) DO UPDATE SET
                slug = excluded.slug,
                title = excluded.title,
+               aliases = excluded.aliases,
                tags = excluded.tags,
                headings = excluded.headings,
                sha256 = excluded.sha256,
@@ -515,6 +611,7 @@ fn apply_index_changes(
                 rel_str,
                 slug,
                 parsed.title,
+                aliases_str,
                 tags_str,
                 headings_str,
                 sha,
@@ -526,7 +623,7 @@ fn apply_index_changes(
         tx.execute("DELETE FROM docs_fts WHERE path = ?1", params![rel_str])?;
         tx.execute(
             "INSERT INTO docs_fts (path, title, tags, headings, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![rel_str, parsed.title, tags_str, headings_str, parsed.body],
+            params![rel_str, fts_title, tags_str, headings_str, parsed.body],
         )?;
         tx.execute("DELETE FROM links WHERE from_path = ?1", params![rel_str])?;
         for target_slug in &parsed.wikilinks {
@@ -534,6 +631,16 @@ fn apply_index_changes(
                 "INSERT OR IGNORE INTO links (from_path, to_slug) VALUES (?1, ?2)",
                 params![rel_str, target_slug],
             )?;
+        }
+        tx.execute("DELETE FROM doc_aliases WHERE path = ?1", params![rel_str])?;
+        for alias in &parsed.aliases {
+            let alias_slug = slugify(alias);
+            if !alias_slug.is_empty() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO doc_aliases (alias_slug, path) VALUES (?1, ?2)",
+                    params![alias_slug, rel_str],
+                )?;
+            }
         }
     }
     tx.commit()
@@ -603,20 +710,22 @@ fn build_fts_query(tokens: &[String], op: &str) -> String {
         .join(op)
 }
 
+fn escape_like(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 fn run_fts_query(
     conn: &Connection,
     fts_expr: &str,
     path_prefix: Option<&str>,
+    tag: Option<&str>,
     limit: usize,
 ) -> Result<Vec<SearchHit>, rusqlite::Error> {
     let limit_i64 = i64::try_from(limit).unwrap_or(10);
-    let prefix_like = path_prefix.map(|p| {
-        let escaped = p
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        format!("{escaped}%")
-    });
+    let prefix_like = path_prefix.map(|p| format!("{}%", escape_like(p)));
+    let tag_like = tag.map(|t| format!("% {} %", escape_like(t)));
 
     // Note: SQLite FTS5 bm25() returns negative scores (more negative = better match).
     // Multiplying by 1.35 for curated wiki/ pages makes them rank above raw inbox notes.
@@ -634,11 +743,12 @@ fn run_fts_query(
         JOIN docs d ON d.path = docs_fts.path
         WHERE docs_fts MATCH ?1
           AND (?2 IS NULL OR d.path LIKE ?2 ESCAPE '\\')
+          AND (?3 IS NULL OR (' ' || lower(d.tags) || ' ') LIKE ?3 ESCAPE '\\')
         ORDER BY score ASC
-        LIMIT ?3";
+        LIMIT ?4";
 
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params![fts_expr, prefix_like, limit_i64], |row| {
+    let rows = stmt.query_map(params![fts_expr, prefix_like, tag_like, limit_i64], |row| {
         let tags_raw: String = row.get(3)?;
         let tags = tags_raw
             .split_whitespace()
@@ -674,24 +784,21 @@ fn run_fts_query(
 fn load_recent_docs(
     conn: &Connection,
     path_prefix: Option<&str>,
+    tag: Option<&str>,
     limit: usize,
 ) -> Result<Vec<RecentDoc>, rusqlite::Error> {
     let limit_i64 = i64::try_from(limit).unwrap_or(10);
-    let prefix_like = path_prefix.map(|p| {
-        let escaped = p
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        format!("{escaped}%")
-    });
+    let prefix_like = path_prefix.map(|p| format!("{}%", escape_like(p)));
+    let tag_like = tag.map(|t| format!("% {} %", escape_like(t)));
 
     let mut stmt = conn.prepare(
         "SELECT path, title, tags FROM docs
          WHERE (?1 IS NULL OR path LIKE ?1 ESCAPE '\\')
+           AND (?2 IS NULL OR (' ' || lower(tags) || ' ') LIKE ?2 ESCAPE '\\')
          ORDER BY mtime_ns DESC
-         LIMIT ?2",
+         LIMIT ?3",
     )?;
-    let rows = stmt.query_map(params![prefix_like, limit_i64], |row| {
+    let rows = stmt.query_map(params![prefix_like, tag_like, limit_i64], |row| {
         let tags_raw: String = row.get(2)?;
         Ok(RecentDoc {
             path: row.get(0)?,
@@ -715,8 +822,8 @@ fn load_backlinks(
     self_path: &str,
 ) -> Result<Vec<String>, rusqlite::Error> {
     let mut stmt = conn.prepare(
-        "SELECT from_path FROM links
-         WHERE to_slug = ?1
+        "SELECT DISTINCT from_path FROM links
+         WHERE (to_slug = ?1 OR to_slug IN (SELECT alias_slug FROM doc_aliases WHERE path = ?2))
            AND from_path != ?2
            AND from_path NOT IN ('index.md', 'wiki/index.md', 'log.md', 'wiki/log.md')
          ORDER BY from_path ASC
@@ -804,7 +911,7 @@ mod tests {
         let index = BrainIndex::open(vault, &tmp.path().join("braind.db"))?;
         assert_eq!(index.doc_count()?, 3);
 
-        let res = index.search(Some("decisao compartilhada"), None, 5, true)?;
+        let res = index.search(Some("decisao compartilhada"), None, None, 5, true)?;
         let SearchOutput::Matches {
             hits, top_content, ..
         } = res
@@ -819,7 +926,7 @@ mod tests {
                 .is_some_and(|c| c.contains("Decisão durável"))
         );
 
-        let res = index.search(Some("brain sync"), None, 5, false)?;
+        let res = index.search(Some("brain sync"), None, None, 5, false)?;
         let SearchOutput::Matches {
             hits,
             related_links,
@@ -857,7 +964,7 @@ mod tests {
         )?;
         index.upsert_single(&written.path, &written.content)?;
 
-        let res = index.search(Some("nebula"), None, 5, false)?;
+        let res = index.search(Some("nebula"), None, None, 5, false)?;
         let SearchOutput::Matches { hits, .. } = res else {
             return Err("expected matches".into());
         };
@@ -885,7 +992,7 @@ mod tests {
         let vault = Vault::open(&vault_dir, Path::new("inbox/agent-captures"))?;
         let index = BrainIndex::open(vault, &tmp.path().join("braind.db"))?;
 
-        let res = index.search(Some("how does oauth refresh work"), None, 5, false)?;
+        let res = index.search(Some("how does oauth refresh work"), None, None, 5, false)?;
         let SearchOutput::Matches { hits, .. } = res else {
             return Err("expected matches".into());
         };
@@ -895,6 +1002,49 @@ mod tests {
         // All-stopword queries fall back to raw tokens instead of returning empty.
         assert_eq!(extract_query_tokens("to be or not"), vec!["not"]);
         assert_eq!(extract_query_tokens("to be"), vec!["to", "be"]);
+        Ok(())
+    }
+
+    #[test]
+    fn aliases_tag_filter_and_reindex_work() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let vault_dir = tmp.path().join("vault");
+        fs::create_dir_all(vault_dir.join("wiki"))?;
+
+        fs::write(
+            vault_dir.join("wiki/superfalva.md"),
+            "---\ntitle: Superfalva\naliases: [SF, Studio]\ntags: [business]\n---\n\nInline #project/braind note.\n",
+        )?;
+        fs::write(
+            vault_dir.join("wiki/ref.md"),
+            "# Ref\n\nPoints to [[SF]] with tag #other.\n",
+        )?;
+
+        let vault = Vault::open(&vault_dir, Path::new("inbox/agent-captures"))?;
+        let index = BrainIndex::open(vault, &tmp.path().join("braind.db"))?;
+
+        // Read via YAML alias resolves page AND includes backlinks written via alias.
+        let page = index.read_page("[[SF]]")?;
+        assert_eq!(page.path, "wiki/superfalva.md");
+        assert_eq!(page.backlinks, vec!["wiki/ref.md"]);
+
+        // Tag filter works in both keyword search and overview mode (with or without leading `#`).
+        let tagged = index.search(None, None, Some("#project/braind"), 10, false)?;
+        let SearchOutput::Overview { recent, .. } = tagged else {
+            return Err("expected overview".into());
+        };
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].path, "wiki/superfalva.md");
+
+        let kw_tagged = index.search(Some("Studio"), None, Some("business"), 10, false)?;
+        let SearchOutput::Matches { hits, .. } = kw_tagged else {
+            return Err("expected matches".into());
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "wiki/superfalva.md");
+
+        // Full reindex preserves count cleanly.
+        assert_eq!(index.reindex()?, 2);
         Ok(())
     }
 }

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-13
+
+### Added
+- Surgical `edit` MCP tool (`path`, `expected_sha256`, `old_text`, `new_text`) for exact-match partial updates with CAS, secret scanning, and atomic writes.
+- Native Obsidian vault fidelity: YAML `aliases` (indexed in FTS5, resolvable via `read`, and included in backlinks), inline `#tags` (outside code fences/backticks/URLs), and an optional `tag` filter on `search`.
+- `braind oauth list` and `braind oauth revoke <client_id>` CLI commands for managing OAuth 2.1 clients.
+- `braind reindex --vault <dir>` CLI command to rebuild derived FTS5/link tables without touching auth state.
+
+### Changed
+- `BrainIndex::sync` now performs vault directory walks and file reads completely outside the SQLite mutex, preventing concurrent search/read stalls on large vaults.
+- OAuth 2.1 refresh token rotation now allows a 15-second grace window for concurrent mobile/web retries (returning `invalid_grant` without revoking the newly issued token family), while preserving full family revocation on replays after 15 seconds.
+- Release workflow builds `linux/amd64` and `linux/arm64` Docker images natively on dedicated runners instead of QEMU emulation.
+
 ## [0.1.1] - 2026-12-12
 
 ### Added
