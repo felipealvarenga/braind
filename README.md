@@ -30,6 +30,27 @@ Every AI app—Claude, ChatGPT, Grok, Claude Code, Codex, OpenCode—traps conte
 - **Safe for concurrent AI writes:** `sha256` optimistic concurrency on overwrites and surgical `edit`s, atomic temp-file staging in `.braind-tmp/`, strict vault path/symlink confinement, built-in secret scanner, and no delete tool.
 - **Zero daemon fragility:** Lock-free lazy stat-sync checks file metadata on demand—no flaky OS file watcher threads, and external sync tools (`git`, Syncthing, Obsidian Sync) work seamlessly alongside it.
 
+## How It Works Day-to-Day
+
+### Where your data lives
+
+Nothing is locked in a cloud service or proprietary database. Everything lives in two places on disk:
+
+| Location | Flag / Default | What's stored |
+| --- | --- | --- |
+| **Vault folder** | `--vault <dir>` | **Your actual notes** — ordinary `.md` files you open in Obsidian, VS Code, or Git. `braind` never hides content in a binary blob. |
+| **State DB** | `--state` (`~/.local/state/braind/braind.db`) | **Auth state** (Argon2id passphrase hash, hashed Bearer/OAuth tokens) + **derived FTS5 search/backlink cache** (rebuildable anytime via `braind reindex`). |
+
+### What using it looks like
+
+Once connected to your AI apps, you just talk normally:
+
+- **Recall from any AI:** *"Search my brain for our Postgres migration checklist."* → The AI calls `search` + `read`, pulling your exact Markdown notes and 1-hop `[[wikilink]]` neighbors.
+- **Capture from anywhere (phone, web, terminal):** *"Save this idea to my brain."* → The AI calls `capture`, writing a dated note under `inbox/agent-captures/YYYY-MM-DD-<title>.md` with YAML frontmatter and `source` stamped automatically (`claude`, `grok`, `laptop`). Nothing is ever overwritten.
+- **Update notes safely:** *"Add this decision to my architecture note."* → The AI calls `read` (getting the current `sha256`), then `edit` (exact-match surgical patch) or `write`.
+- **Edit by hand anytime:** Open the same vault folder in Obsidian or your editor; `braind` automatically re-indexes external edits on the next query.
+- **Optional curation loop (`SCHEMA.md`):** Drop a `SCHEMA.md` file in your vault explaining your folders, tags, and rules (e.g., raw ideas in `inbox/`, durable knowledge in `wiki/`). Every AI receives it automatically on connect via MCP `instructions`.
+
 ## Install
 
 **Prebuilt binary (Linux `x86_64`/`arm64`, macOS `arm64`/`x86_64`)** from [GitHub Releases](https://github.com/felipealvarenga/braind/releases):
