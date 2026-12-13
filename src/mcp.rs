@@ -37,6 +37,8 @@ pub struct SearchArgs {
     pub query: Option<String>,
     /// Optional relative path prefix filter, e.g. "wiki/concepts/" or "inbox/".
     pub path_prefix: Option<String>,
+    /// Optional tag filter (with or without leading `#`), e.g. "architecture" or "#project/braind".
+    pub tag: Option<String>,
     /// Maximum number of results (1-25, default 10).
     pub limit: Option<usize>,
     /// When true, includes the top hit's Markdown content (up to 8 KiB) for 1-round-trip recall.
@@ -69,6 +71,18 @@ pub struct WriteArgs {
     pub expected_sha256: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EditArgs {
+    /// Vault-relative .md path of the existing page to edit.
+    pub path: String,
+    /// Current sha256 returned by `read` (prevents clobbering concurrent edits).
+    pub expected_sha256: String,
+    /// Exact text snippet to replace (must match uniquely in the page).
+    pub old_text: String,
+    /// Replacement text. Never include secrets or credentials.
+    pub new_text: String,
+}
+
 #[tool_router]
 impl BrainServer {
     pub fn new(index: Arc<BrainIndex>) -> Self {
@@ -92,6 +106,7 @@ impl BrainServer {
             index.search(
                 args.query.as_deref(),
                 args.path_prefix.as_deref(),
+                args.tag.as_deref(),
                 limit,
                 include_top,
             )
@@ -223,6 +238,60 @@ impl BrainServer {
                     path = %path_log,
                     reason = %err,
                     "brain write rejected"
+                );
+                Ok(CallToolResult::error(vec![ContentBlock::text(
+                    err.to_string(),
+                )]))
+            }
+        }
+    }
+
+    #[tool(
+        description = "Surgically edit an existing Markdown page by replacing one exact unique `old_text` snippet with `new_text`. Requires `expected_sha256` from `read`. Preferred over `write` for partial updates; blocks secrets."
+    )]
+    async fn edit(
+        &self,
+        Parameters(args): Parameters<EditArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let source_log = caller_label(&ctx);
+        let path_log = args.path.clone();
+        let index = Arc::clone(&self.index);
+        let res = tokio::task::spawn_blocking(move || {
+            let written = index.vault().edit_markdown(
+                &args.path,
+                &args.expected_sha256,
+                &args.old_text,
+                &args.new_text,
+            )?;
+            if let Err(err) = index.upsert_single(&written.path, &written.content) {
+                tracing::warn!(path = %written.path, error = %err, "incremental index update failed after edit");
+            }
+            Ok::<_, crate::vault::VaultError>(written)
+        })
+        .await
+        .map_err(|e| rmcp::ErrorData::internal_error(format!("task failed: {e}"), None))?;
+
+        match res {
+            Ok(written) => {
+                tracing::info!(
+                    caller = %source_log,
+                    path = %written.path,
+                    bytes = written.bytes,
+                    "brain page edited"
+                );
+                json_tool_result(&serde_json::json!({
+                    "path": written.path,
+                    "sha256": written.sha256,
+                    "bytes": written.bytes,
+                }))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    caller = %source_log,
+                    path = %path_log,
+                    reason = %err,
+                    "brain edit rejected"
                 );
                 Ok(CallToolResult::error(vec![ContentBlock::text(
                     err.to_string(),

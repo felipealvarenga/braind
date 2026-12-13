@@ -28,6 +28,7 @@ use crate::index::{configure_connection, ensure_private_state_dir, set_private_f
 
 const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 const REFRESH_TOKEN_TTL_SECS: i64 = 90 * 24 * 3600;
+const REFRESH_REPLAY_GRACE_SECS: i64 = 15;
 const AUTH_CODE_TTL_SECS: i64 = 60;
 const PENDING_AUTH_TTL_SECS: i64 = 600;
 const MIN_PASSPHRASE_LEN: usize = 8;
@@ -133,6 +134,15 @@ pub struct RegisteredClient {
     pub token_endpoint_auth_method: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthClientInfo {
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub created_at: i64,
+    pub approved: bool,
+}
+
 #[derive(Debug, Clone)]
 struct CachedToken {
     identity: CallerIdentity,
@@ -221,6 +231,60 @@ impl AuthStore {
             |r| r.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    pub fn list_oauth_clients(&self) -> Result<Vec<OAuthClientInfo>, AuthError> {
+        let conn = self.conn.lock().map_err(|_| AuthError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT client_id, client_name, redirect_uris, created_at, approved
+             FROM oauth_clients
+             ORDER BY approved DESC, created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let uris_json: String = row.get(2)?;
+            let redirect_uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
+            Ok(OAuthClientInfo {
+                client_id: row.get(0)?,
+                client_name: row.get(1)?,
+                redirect_uris,
+                created_at: row.get(3)?,
+                approved: row.get::<_, i64>(4)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_oauth_client(&self, client_id: &str) -> Result<bool, AuthError> {
+        let clean = client_id.trim();
+        let mut conn = self.conn.lock().map_err(|_| AuthError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE tokens SET revoked = 1 WHERE client_id = ?1 AND revoked = 0",
+            params![clean],
+        )?;
+        tx.execute(
+            "UPDATE refresh_tokens SET revoked = 1 WHERE client_id = ?1 AND revoked = 0",
+            params![clean],
+        )?;
+        tx.execute(
+            "DELETE FROM oauth_codes WHERE client_id = ?1",
+            params![clean],
+        )?;
+        tx.execute(
+            "DELETE FROM oauth_pending WHERE client_id = ?1",
+            params![clean],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM oauth_clients WHERE client_id = ?1",
+            params![clean],
+        )?;
+        tx.commit()?;
+        self.invalidate_token_cache();
+        Ok(removed > 0)
     }
 
     fn owner_hash(&self) -> Result<Option<String>, AuthError> {
@@ -649,7 +713,7 @@ impl AuthStore {
         }
 
         let response = issue_token_pair_tx(&tx, &stored_client, &client_name, &scope, now)?;
-        let _ = prune_expired_rows_tx(&tx, now);
+        let _ = prune_expired_rows(&tx, now);
         tx.commit()?;
         tracing::info!(client = %client_name, "oauth authorization_code exchanged");
         Ok(Ok(response))
@@ -660,15 +724,23 @@ impl AuthStore {
         refresh_token: &str,
         client_id: Option<&str>,
     ) -> Result<Result<TokenResponse, (&'static str, &'static str)>, AuthError> {
+        self.exchange_refresh_token_at(refresh_token, client_id, unix_now())
+    }
+
+    fn exchange_refresh_token_at(
+        &self,
+        refresh_token: &str,
+        client_id: Option<&str>,
+        now: i64,
+    ) -> Result<Result<TokenResponse, (&'static str, &'static str)>, AuthError> {
         let refresh_hash = sha256_b64(refresh_token);
-        let now = unix_now();
         let mut conn = self.conn.lock().map_err(|_| AuthError::LockPoisoned)?;
         let tx = conn.transaction()?;
 
         #[allow(clippy::type_complexity)]
-        let row: Option<(String, String, String, i64, i64, i64)> = tx
+        let row: Option<(String, String, String, i64, i64, Option<i64>, i64)> = tx
             .query_row(
-                "SELECT client_id, label, scope, expires_at, used, revoked
+                "SELECT client_id, label, scope, expires_at, used, used_at, revoked
                  FROM refresh_tokens WHERE token_hash = ?1",
                 params![refresh_hash],
                 |r| {
@@ -679,12 +751,13 @@ impl AuthStore {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((stored_client, label, scope, expires_at, used, revoked)) = row else {
+        let Some((stored_client, label, scope, expires_at, used, used_at, revoked)) = row else {
             tx.commit()?;
             return Ok(Err(("invalid_grant", "unknown refresh token")));
         };
@@ -698,6 +771,14 @@ impl AuthStore {
         }
 
         if used != 0 {
+            if used_at.is_some_and(|t| now.saturating_sub(t) <= REFRESH_REPLAY_GRACE_SECS) {
+                tx.commit()?;
+                tracing::info!(
+                    client = %label,
+                    "ignored concurrent refresh retry within grace window"
+                );
+                return Ok(Err(("invalid_grant", "refresh token already rotated")));
+            }
             tx.execute(
                 "UPDATE refresh_tokens SET revoked = 1 WHERE client_id = ?1",
                 params![stored_client],
@@ -718,12 +799,12 @@ impl AuthStore {
         }
 
         tx.execute(
-            "UPDATE refresh_tokens SET used = 1 WHERE token_hash = ?1",
-            params![refresh_hash],
+            "UPDATE refresh_tokens SET used = 1, used_at = ?2 WHERE token_hash = ?1",
+            params![refresh_hash, now],
         )?;
 
         let response = issue_token_pair_tx(&tx, &stored_client, &label, &scope, now)?;
-        let _ = prune_expired_rows_tx(&tx, now);
+        let _ = prune_expired_rows(&tx, now);
         tx.commit()?;
         Ok(Ok(response))
     }
@@ -1644,6 +1725,7 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             created_at INTEGER NOT NULL,
             expires_at INTEGER NOT NULL,
             used INTEGER NOT NULL DEFAULT 0,
+            used_at INTEGER,
             revoked INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_refresh_client ON refresh_tokens(client_id);
@@ -1654,19 +1736,27 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         );",
     )?;
 
-    // Backfill `approved` column if upgrading from an earlier braind.db.
-    let has_approved: bool = conn
-        .prepare("PRAGMA table_info(oauth_clients)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|col| col == "approved");
-    if !has_approved {
+    // Backfill columns when upgrading from an earlier braind.db.
+    if !table_has_column(conn, "oauth_clients", "approved")? {
         conn.execute(
             "ALTER TABLE oauth_clients ADD COLUMN approved INTEGER NOT NULL DEFAULT 1",
             [],
         )?;
     }
+    if !table_has_column(conn, "refresh_tokens", "used_at")? {
+        conn.execute("ALTER TABLE refresh_tokens ADD COLUMN used_at INTEGER", [])?;
+    }
     Ok(())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let sql = format!("PRAGMA table_info({table})");
+    let has = conn
+        .prepare(&sql)?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .flatten()
+        .any(|col| col == column);
+    Ok(has)
 }
 
 fn prune_expired_rows(conn: &Connection, now: i64) -> Result<(), rusqlite::Error> {
@@ -1689,26 +1779,6 @@ fn prune_expired_rows(conn: &Connection, now: i64) -> Result<(), rusqlite::Error
     conn.execute(
         "DELETE FROM auth_failures WHERE occurred_at < ?1",
         params![now - AUTH_FAILURE_WINDOW_SECS],
-    )?;
-    Ok(())
-}
-
-fn prune_expired_rows_tx(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<(), rusqlite::Error> {
-    tx.execute(
-        "DELETE FROM oauth_pending WHERE expires_at < ?1",
-        params![now],
-    )?;
-    tx.execute(
-        "DELETE FROM oauth_codes WHERE expires_at < ?1",
-        params![now],
-    )?;
-    tx.execute(
-        "DELETE FROM tokens WHERE expires_at IS NOT NULL AND expires_at < ?1",
-        params![now - 86_400],
-    )?;
-    tx.execute(
-        "DELETE FROM refresh_tokens WHERE expires_at < ?1",
-        params![now - 86_400],
     )?;
     Ok(())
 }
@@ -1916,6 +1986,78 @@ mod tests {
             approve_pos < deny_pos,
             "approve must precede deny in DOM order so pressing Enter approves"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_grace_window_and_post_grace_replay_revocation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let store = AuthStore::open(&tmp.path().join("braind.db"), "https://brain.example.com")?;
+        let client =
+            store.register_client_manual(Some("Claude"), &["https://claude.ai/cb".into()])?;
+
+        let now = unix_now();
+        let pending = PendingAuth {
+            client_id: client.client_id.clone(),
+            client_name: client.client_name.clone(),
+            redirect_uri: "https://claude.ai/cb".into(),
+            code_challenge: sha256_b64("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            state: None,
+            scope: "brain".into(),
+            resource: None,
+            expires_at: now + 300,
+        };
+        let code = store.issue_auth_code(&pending)?;
+        let initial = store
+            .exchange_auth_code(
+                &code,
+                &client.client_id,
+                "https://claude.ai/cb",
+                "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+                None,
+            )?
+            .map_err(|(e, d)| format!("{e}: {d}"))?;
+
+        let rotated = store
+            .exchange_refresh_token_at(&initial.refresh_token, Some(&client.client_id), now + 10)?
+            .map_err(|(e, d)| format!("{e}: {d}"))?;
+        assert!(store.verify_bearer(&rotated.access_token)?.is_some());
+
+        // Concurrent duplicate retry within 15s grace window fails cleanly WITHOUT revoking access2.
+        let retry = store.exchange_refresh_token_at(
+            &initial.refresh_token,
+            Some(&client.client_id),
+            now + 10 + REFRESH_REPLAY_GRACE_SECS,
+        )?;
+        assert!(matches!(retry, Err(("invalid_grant", _))));
+        assert!(store.verify_bearer(&rotated.access_token)?.is_some());
+
+        // Replay after grace window revokes the entire client token family.
+        let replay = store.exchange_refresh_token_at(
+            &initial.refresh_token,
+            Some(&client.client_id),
+            now + 10 + REFRESH_REPLAY_GRACE_SECS + 1,
+        )?;
+        assert!(matches!(replay, Err(("invalid_grant", _))));
+        assert!(store.verify_bearer(&rotated.access_token)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_client_list_and_revoke_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let store = AuthStore::open(&tmp.path().join("braind.db"), "https://brain.example.com")?;
+        let c = store.register_client_manual(Some("Grok"), &["https://grok.com/cb".into()])?;
+
+        let clients = store.list_oauth_clients()?;
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].client_id, c.client_id);
+        assert!(clients[0].approved);
+
+        assert!(store.revoke_oauth_client(&c.client_id)?);
+        assert!(!store.revoke_oauth_client(&c.client_id)?);
+        assert!(store.list_oauth_clients()?.is_empty());
         Ok(())
     }
 }

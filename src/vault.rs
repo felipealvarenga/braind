@@ -45,6 +45,8 @@ pub enum VaultError {
     OverwriteRequiresHash { actual: String },
     #[error("write conflict: expected sha256 {expected}, but current file is {actual}")]
     Conflict { expected: String, actual: String },
+    #[error("edit failed: {0}")]
+    EditFailed(String),
     #[error("blocked write: possible secret ({rule}) detected on line {line}")]
     SecretDetected { rule: &'static str, line: usize },
     #[error("content exceeds maximum size of {MAX_WRITE_BYTES} bytes")]
@@ -84,6 +86,7 @@ pub struct WriteResult {
 #[derive(Debug, Clone)]
 pub struct ParsedMarkdown {
     pub title: String,
+    pub aliases: Vec<String>,
     pub tags: Vec<String>,
     pub headings: Vec<String>,
     pub wikilinks: Vec<String>,
@@ -308,6 +311,76 @@ impl Vault {
         })
     }
 
+    /// Serialized, CAS-guarded, secret-checked, exact-match surgical edit of an existing page.
+    pub fn edit_markdown(
+        &self,
+        raw_rel: &str,
+        expected_sha256: &str,
+        old_text: &str,
+        new_text: &str,
+    ) -> Result<WriteResult, VaultError> {
+        if old_text.is_empty() {
+            return Err(VaultError::EditFailed("old_text cannot be empty".into()));
+        }
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| VaultError::LockPoisoned)?;
+
+        let rel = self.normalize_md_path(raw_rel)?;
+        let abs = self.verify_confined(&rel)?;
+        let meta = match fs::metadata(&abs) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(VaultError::NotFound(raw_rel.to_string()));
+            }
+            Err(err) => return Err(VaultError::Io(err)),
+        };
+        if meta.len() > u64::try_from(MAX_WRITE_BYTES).unwrap_or(u64::MAX) {
+            return Err(VaultError::PayloadTooLarge);
+        }
+        let current = fs::read_to_string(&abs)?;
+        let actual_hash = sha256_hex(current.as_bytes());
+        if !actual_hash.eq_ignore_ascii_case(expected_sha256.trim()) {
+            return Err(VaultError::Conflict {
+                expected: expected_sha256.to_string(),
+                actual: actual_hash,
+            });
+        }
+
+        let matches: Vec<(usize, &str)> = current.match_indices(old_text).collect();
+        match matches.len() {
+            0 => return Err(VaultError::EditFailed("old_text not found in page".into())),
+            1 => {}
+            n => {
+                return Err(VaultError::EditFailed(format!(
+                    "old_text matched {n} places; include more surrounding context to match uniquely"
+                )));
+            }
+        }
+
+        let updated = current.replacen(old_text, new_text, 1);
+        if updated.len() > MAX_WRITE_BYTES {
+            return Err(VaultError::PayloadTooLarge);
+        }
+        if let Some(m) = secrets::scan(&updated) {
+            return Err(VaultError::SecretDetected {
+                rule: m.rule,
+                line: m.line,
+            });
+        }
+
+        self.atomic_write(&abs, updated.as_bytes())?;
+        let new_hash = sha256_hex(updated.as_bytes());
+        Ok(WriteResult {
+            path: path_to_slash(&rel),
+            sha256: new_hash,
+            created: false,
+            bytes: updated.len(),
+            content: updated,
+        })
+    }
+
     /// Stage temp files inside `<vault>/.braind-tmp/` (same filesystem for atomic rename,
     /// outside `wiki/` and `inbox/` so Git sync timers never stage a transient temp file).
     fn atomic_write(&self, dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
@@ -426,10 +499,10 @@ impl Vault {
         let base = "\
 You are connected to the owner's personal Markdown brain via braind.
 Workflow:
-1. Call `search` first (pass an empty query to view index.md and recent files, or pass keywords for BM25 + wikilink graph results; set `include_top_content: true` when you want the top hit's full page in one round trip).
-2. Call `read` with a path or slug to get full Markdown, backlinks, and the current `sha256` hash.
+1. Call `search` first (pass an empty query to view index.md and recent files, or pass keywords / `tag` for BM25 + wikilink graph results; set `include_top_content: true` when you want the top hit's full page in one round trip).
+2. Call `read` with a path, slug, alias, or [[wikilink]] to get full Markdown, backlinks, and the current `sha256` hash.
 3. For new notes, ideas, or raw captures, call `capture` (creates a dated file in the inbox safely without overwriting anything).
-4. To create or update a specific Markdown page, call `write` (updating an existing page requires `expected_sha256` from `read`). Never write secrets, tokens, or credentials.";
+4. To update part of an existing page, prefer `edit` (exact unique match + `expected_sha256`). To create a new page or replace an entire file, call `write`. Never write secrets, tokens, or credentials.";
 
         match schema_excerpt {
             Some((path, schema)) => format!("{base}\n\n## Vault Schema ({path})\n\n{schema}"),
@@ -495,11 +568,12 @@ pub fn slugify(input: &str) -> String {
 }
 
 pub fn parse_markdown(rel_path: &str, content: &str) -> ParsedMarkdown {
-    let (fm_title, tags, body_slice) = split_frontmatter(content);
+    let (fm_title, aliases, mut tags, body_slice) = split_frontmatter(content);
 
     let mut headings = Vec::new();
     let mut h1_title: Option<String> = None;
     let mut links = BTreeSet::new();
+    let mut inline_tags = BTreeSet::new();
     let mut in_fence = false;
 
     for line in body_slice.lines() {
@@ -525,6 +599,16 @@ pub fn parse_markdown(rel_path: &str, content: &str) -> ParsedMarkdown {
             }
         }
         extract_wikilinks(line, &mut links);
+        extract_inline_tags(line, &mut inline_tags);
+    }
+
+    for tag in inline_tags {
+        if !tags
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&tag))
+        {
+            tags.push(tag);
+        }
     }
 
     let fallback_title = Path::new(rel_path)
@@ -537,6 +621,7 @@ pub fn parse_markdown(rel_path: &str, content: &str) -> ParsedMarkdown {
 
     ParsedMarkdown {
         title,
+        aliases,
         tags,
         headings,
         wikilinks: links.into_iter().collect(),
@@ -544,12 +629,19 @@ pub fn parse_markdown(rel_path: &str, content: &str) -> ParsedMarkdown {
     }
 }
 
-fn split_frontmatter(content: &str) -> (Option<String>, Vec<String>, &str) {
+#[derive(Clone, Copy)]
+enum YamlListField {
+    None,
+    Tags,
+    Aliases,
+}
+
+fn split_frontmatter(content: &str) -> (Option<String>, Vec<String>, Vec<String>, &str) {
     let Some(rest) = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))
     else {
-        return (None, Vec::new(), content);
+        return (None, Vec::new(), Vec::new(), content);
     };
 
     let mut fm_end = None;
@@ -564,30 +656,35 @@ fn split_frontmatter(content: &str) -> (Option<String>, Vec<String>, &str) {
     }
 
     let Some((yaml_end, body_start)) = fm_end else {
-        return (None, Vec::new(), content);
+        return (None, Vec::new(), Vec::new(), content);
     };
     let yaml = &rest[..yaml_end];
     let body = &rest[body_start..];
 
     let mut title = None;
+    let mut aliases = Vec::new();
     let mut tags = Vec::new();
-    let mut in_tags_list = false;
+    let mut active_list = YamlListField::None;
 
     for line in yaml.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if in_tags_list {
+        if !matches!(active_list, YamlListField::None) {
             if let Some(item) = trimmed.strip_prefix("- ") {
-                let tag = unquote_yaml(item.trim());
-                if !tag.is_empty() {
-                    tags.push(tag);
+                let value = unquote_yaml(item.trim());
+                if !value.is_empty() {
+                    match active_list {
+                        YamlListField::Tags => push_tag(&mut tags, &value),
+                        YamlListField::Aliases => aliases.push(value),
+                        YamlListField::None => {}
+                    }
                 }
                 continue;
             }
             if !line.starts_with(' ') && !line.starts_with('\t') {
-                in_tags_list = false;
+                active_list = YamlListField::None;
             }
         }
         let Some((key, raw_val)) = trimmed.split_once(':') else {
@@ -602,29 +699,100 @@ fn split_frontmatter(content: &str) -> (Option<String>, Vec<String>, &str) {
                     title = Some(t);
                 }
             }
-            "tags" => {
+            "tags" | "tag" => {
                 if val.is_empty() {
-                    in_tags_list = true;
-                } else if let Some(inner) = val.strip_prefix('[').and_then(|v| v.strip_suffix(']'))
-                {
-                    for part in inner.split(',') {
-                        let tag = unquote_yaml(part.trim());
-                        if !tag.is_empty() {
-                            tags.push(tag);
-                        }
-                    }
+                    active_list = YamlListField::Tags;
                 } else {
-                    let tag = unquote_yaml(val);
-                    if !tag.is_empty() {
-                        tags.push(tag);
+                    for item in parse_yaml_inline_list(val) {
+                        push_tag(&mut tags, &item);
                     }
+                }
+            }
+            "aliases" | "alias" => {
+                if val.is_empty() {
+                    active_list = YamlListField::Aliases;
+                } else {
+                    aliases.extend(parse_yaml_inline_list(val));
                 }
             }
             _ => {}
         }
     }
 
-    (title, tags, body)
+    (title, aliases, tags, body)
+}
+
+fn parse_yaml_inline_list(val: &str) -> Vec<String> {
+    if let Some(inner) = val.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        inner
+            .split(',')
+            .map(|part| unquote_yaml(part.trim()))
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        let single = unquote_yaml(val);
+        if single.is_empty() {
+            Vec::new()
+        } else {
+            vec![single]
+        }
+    }
+}
+
+fn push_tag(tags: &mut Vec<String>, raw: &str) {
+    let clean = raw.trim().trim_start_matches('#');
+    if !clean.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
+        tags.push(clean.to_string());
+    }
+}
+
+fn extract_inline_tags(line: &str, out: &mut BTreeSet<String>) {
+    let mut in_code = false;
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        if ch == '`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if in_code || ch != '#' {
+            i += 1;
+            continue;
+        }
+        let valid_before = i == 0
+            || matches!(
+                chars[i - 1].1,
+                ' ' | '\t' | '(' | '[' | '{' | ',' | ';' | ':'
+            );
+        if !valid_before {
+            i += 1;
+            continue;
+        }
+        let Some(&(_, first)) = chars.get(i + 1) else {
+            break;
+        };
+        if !first.is_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = byte_idx + ch.len_utf8();
+        let mut j = i + 1;
+        while let Some(&(_, c)) = chars.get(j) {
+            if c.is_alphanumeric() || matches!(c, '_' | '-' | '/') {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let end = chars.get(j).map_or(line.len(), |&(b, _)| b);
+        let tag = line[start..end].trim_end_matches('/');
+        if !tag.is_empty() {
+            out.insert(tag.to_string());
+        }
+        i = j;
+    }
 }
 
 fn unquote_yaml(val: &str) -> String {
@@ -873,5 +1041,82 @@ Links to [[shared-agent-memory]] and [[concepts/karpathy-llm-wiki|Wiki]] and [[f
         let captured = vault.capture("Line1\r\nLine2", "Body", &["tag\rone".into()], "cli")?;
         assert!(!captured.content.contains('\r'));
         Ok(())
+    }
+
+    #[test]
+    fn edit_markdown_enforces_cas_uniqueness_and_secret_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let vault = Vault::open(tmp.path(), Path::new("inbox/agent-captures"))?;
+        let created = vault.write_markdown(
+            "wiki/page.md",
+            "# Page\n\n- item one\n- item one\n- unique line\n",
+            None,
+        )?;
+
+        // Ambiguous match is rejected.
+        assert!(matches!(
+            vault.edit_markdown("wiki/page.md", &created.sha256, "item one", "changed"),
+            Err(VaultError::EditFailed(msg)) if msg.contains("matched 2 places")
+        ));
+
+        // Missing match is rejected.
+        assert!(matches!(
+            vault.edit_markdown("wiki/page.md", &created.sha256, "nope", "changed"),
+            Err(VaultError::EditFailed(msg)) if msg.contains("not found")
+        ));
+
+        // Wrong sha256 is rejected.
+        assert!(matches!(
+            vault.edit_markdown("wiki/page.md", "badhash", "unique line", "updated line"),
+            Err(VaultError::Conflict { .. })
+        ));
+
+        // Secret injection is rejected.
+        assert!(matches!(
+            vault.edit_markdown(
+                "wiki/page.md",
+                &created.sha256,
+                "unique line",
+                "ghp_1234567890abcdefghijklmnop"
+            ),
+            Err(VaultError::SecretDetected { .. })
+        ));
+
+        // Exact unique edit succeeds atomically.
+        let edited = vault.edit_markdown(
+            "wiki/page.md",
+            &created.sha256,
+            "unique line",
+            "updated line",
+        )?;
+        assert!(!edited.created);
+        assert!(edited.content.contains("- updated line\n"));
+        assert_ne!(edited.sha256, created.sha256);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_yaml_aliases_and_inline_obsidian_tags() {
+        let md = "\
+---
+title: Superfalva
+aliases:
+  - SF
+  - Superfalva Studio
+tags: [business]
+---
+
+# Superfalva
+
+Notes about #ai-agents and nested #project/braind.
+Ignore `#not-a-tag`, https://example.com#anchor, and #12345.
+```
+#code-tag
+```
+";
+        let parsed = parse_markdown("wiki/entities/superfalva.md", md);
+        assert_eq!(parsed.aliases, vec!["SF", "Superfalva Studio"]);
+        assert_eq!(parsed.tags, vec!["business", "ai-agents", "project/braind"]);
     }
 }

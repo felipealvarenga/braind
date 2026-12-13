@@ -1,6 +1,6 @@
 [package]
 name = "braind"
-version = "0.1.1"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.89"
 description = "Self-hosted Markdown brain MCP daemon with built-in OAuth 2.1, FTS5 + wikilink graph search, and zero external services"
