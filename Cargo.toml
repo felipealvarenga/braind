@@ -1,6 +1,6 @@
 [package]
 name = "braind"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.89"
 description = "Connect Claude, ChatGPT, Grok, and coding agents to your Obsidian vault or Markdown notes. Self-hosted MCP server with built-in OAuth 2.1 in one Rust binary."

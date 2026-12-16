@@ -7,9 +7,11 @@ use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::Json;
+use axum::extract::rejection::{FormRejection, JsonRejection};
 use axum::extract::{Form, Query, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, LOCATION, ORIGIN, PRAGMA, RETRY_AFTER, WWW_AUTHENTICATE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, ORIGIN, PRAGMA, RETRY_AFTER,
+    WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -40,6 +42,7 @@ const DCR_WINDOW: Duration = Duration::from_secs(3600);
 const MAX_UNAPPROVED_CLIENTS: i64 = 20;
 const UNAPPROVED_CLIENT_TTL_SECS: i64 = 24 * 3600;
 const MAX_PENDING_AUTHS: i64 = 50;
+const MAX_STATE_LEN: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -1039,8 +1042,22 @@ pub async fn authorization_server_metadata(State(auth): State<AuthStore>) -> Res
 
 pub async fn oauth_register(
     State(auth): State<AuthStore>,
-    Json(req): Json<RegisterRequest>,
+    req: Result<Json<RegisterRequest>, JsonRejection>,
 ) -> Response {
+    let Json(req) = match req {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::warn!(reason = %err, "oauth DCR request body rejected");
+            return json_with_nosniff(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "invalid_client_metadata",
+                    "error_description": "invalid JSON client registration payload",
+                }),
+            );
+        }
+    };
+
     let res = tokio::task::spawn_blocking(move || {
         auth.register_client_dcr(req.client_name.as_deref(), &req.redirect_uris)
     })
@@ -1051,14 +1068,18 @@ pub async fn oauth_register(
             tracing::info!(client_id = %client.client_id, client = %client.client_name, "oauth client registered via DCR");
             json_with_nosniff(StatusCode::CREATED, client)
         }
-        Ok(Err(AuthError::DcrDisabled)) => json_with_nosniff(
-            StatusCode::FORBIDDEN,
-            serde_json::json!({
-                "error": "access_denied",
-                "error_description": "dynamic client registration is disabled",
-            }),
-        ),
+        Ok(Err(AuthError::DcrDisabled)) => {
+            tracing::warn!("rejected oauth DCR request: dynamic client registration is disabled");
+            json_with_nosniff(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": "access_denied",
+                    "error_description": "dynamic client registration is disabled",
+                }),
+            )
+        }
         Ok(Err(AuthError::TooManyRegistrations)) => {
+            tracing::warn!("rejected oauth DCR request: rate/cap limit reached");
             let mut resp = json_with_nosniff(
                 StatusCode::TOO_MANY_REQUESTS,
                 serde_json::json!({
@@ -1070,13 +1091,16 @@ pub async fn oauth_register(
                 .insert(RETRY_AFTER, HeaderValue::from_static("3600"));
             resp
         }
-        Ok(Err(err)) => json_with_nosniff(
-            StatusCode::BAD_REQUEST,
-            serde_json::json!({
-                "error": "invalid_client_metadata",
-                "error_description": err.to_string(),
-            }),
-        ),
+        Ok(Err(err)) => {
+            tracing::warn!(reason = %err, "rejected oauth DCR request: invalid metadata");
+            json_with_nosniff(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "invalid_client_metadata",
+                    "error_description": err.to_string(),
+                }),
+            )
+        }
         Err(_) => json_with_nosniff(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": "server_error" }),
@@ -1150,12 +1174,24 @@ pub async fn oauth_authorize_get(
         return plain_error_html(StatusCode::BAD_REQUEST, "unregistered redirect_uri");
     }
 
+    if let Some(st) = q.state.as_deref()
+        && st.chars().count() > MAX_STATE_LEN
+    {
+        tracing::warn!(
+            client_id,
+            state_len = st.len(),
+            "rejected oauth authorize: state exceeds max length"
+        );
+        return plain_error_html(StatusCode::BAD_REQUEST, "state parameter too long");
+    }
+
+    let state_len = q.state.as_deref().map_or(0, str::len);
     let pending = PendingAuth {
         client_id: client_id.to_string(),
         client_name: client_name.clone(),
         redirect_uri: redirect_uri.to_string(),
         code_challenge: challenge.to_string(),
-        state: q.state.map(|s| s.chars().take(512).collect()),
+        state: q.state,
         scope: "brain".to_string(),
         resource: q.resource.filter(|s| !s.trim().is_empty()),
         expires_at: unix_now() + PENDING_AUTH_TTL_SECS,
@@ -1175,6 +1211,12 @@ pub async fn oauth_authorize_get(
         );
     };
 
+    tracing::info!(
+        client_id,
+        client = %client_name,
+        state_len,
+        "oauth authorize page served"
+    );
     render_consent_page(&client_name, redirect_uri, &csrf, auth.is_read_only(), None)
 }
 
@@ -1288,8 +1330,28 @@ pub async fn oauth_authorize_post(
 pub async fn oauth_token(
     State(auth): State<AuthStore>,
     headers: HeaderMap,
-    Form(form): Form<TokenForm>,
+    form_result: Result<Form<TokenForm>, FormRejection>,
 ) -> Response {
+    let Form(form) = match form_result {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let content_type = headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("<missing>");
+            tracing::warn!(
+                reason = %err,
+                content_type,
+                "oauth token form parse failed"
+            );
+            return oauth_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid token request body",
+            );
+        }
+    };
+
     let basic_client_id = extract_basic_client_id(&headers);
     let client_id = form
         .client_id
@@ -1297,6 +1359,16 @@ pub async fn oauth_token(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or(basic_client_id);
+
+    let grant_type_log = form.grant_type.clone();
+    let has_client_id = client_id.is_some();
+    let has_code = form.code.is_some();
+    let has_redirect_uri = form.redirect_uri.is_some();
+    let has_code_verifier = form.code_verifier.is_some();
+    let has_resource = form
+        .resource
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
 
     let res = tokio::task::spawn_blocking(move || match form.grant_type.as_str() {
         "authorization_code" => {
@@ -1341,7 +1413,20 @@ pub async fn oauth_token(
                 .insert(PRAGMA, HeaderValue::from_static("no-cache"));
             resp
         }
-        Ok(Ok(Err((code, desc)))) => oauth_error_response(StatusCode::BAD_REQUEST, code, desc),
+        Ok(Ok(Err((code, desc)))) => {
+            tracing::warn!(
+                grant_type = %grant_type_log,
+                error = code,
+                description = desc,
+                has_client_id,
+                has_code,
+                has_redirect_uri,
+                has_code_verifier,
+                has_resource,
+                "oauth token request rejected"
+            );
+            oauth_error_response(StatusCode::BAD_REQUEST, code, desc)
+        }
         _ => oauth_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",

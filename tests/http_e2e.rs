@@ -821,3 +821,93 @@ async fn read_only_server_exposes_only_search_and_read() {
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn oauth_preserves_long_state_verbatim_and_rejects_oversized_state() {
+    let srv = TestServer::start().await;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+
+    let redirect_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test";
+    let reg: Value = client
+        .post(format!("{}/oauth/register", srv.base_url))
+        .json(&json!({
+            "client_name": "Google",
+            "redirect_uris": [redirect_uri]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let client_id = reg["client_id"].as_str().unwrap();
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-extra";
+    let challenge = sha256_b64(verifier);
+
+    // 1. Long opaque state (>512 chars, typical for Google account linking) must round-trip verbatim.
+    let long_state = format!("prefix-{}-suffix", "aB9_".repeat(300));
+    assert!(long_state.len() > 1024);
+
+    let consent = client
+        .get(format!("{}/oauth/authorize", srv.base_url))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", long_state.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consent.status(), 200);
+    let csrf = extract_csrf(&consent.text().await.unwrap());
+
+    let approved = client
+        .post(format!("{}/oauth/authorize", srv.base_url))
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("passphrase", "correct-horse-battery"),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), 303);
+    let loc = approved
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let parsed_loc = Url::parse(loc).unwrap();
+    let returned_state = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    assert_eq!(returned_state, long_state);
+
+    // 2. Oversized state (>4096 chars) is rejected explicitly with 400 rather than silently truncated.
+    let huge_state = "x".repeat(4097);
+    let rejected = client
+        .get(format!("{}/oauth/authorize", srv.base_url))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", huge_state.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+}

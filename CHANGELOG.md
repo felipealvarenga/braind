@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-16
+
+### Fixed
+- OAuth 2.1 `/oauth/authorize` now preserves `state` values up to 4096 characters verbatim and rejects longer values with `400 Bad Request` instead of silently truncating at 512 characters (fixes Gemini Web and other OAuth clients with long opaque `state` payloads).
+- Added diagnostic warning logs for rejected `/oauth/register` and `/oauth/token` requests (including Axum payload/form parse failures) and `state_len` logging on `/oauth/authorize` without logging secrets, authorization codes, or tokens.
+
 ## [0.1.5] - 2026-12-13
 
 ### Added

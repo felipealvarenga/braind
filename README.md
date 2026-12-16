@@ -60,7 +60,7 @@ Remove `--read-only` when you're ready to let assistants capture and edit notes.
 
 ---
 
-## Connect your phone & web AI apps (Claude, ChatGPT, Grok)
+## Connect your phone & web AI apps (Claude, ChatGPT, Gemini, Grok)
 
 `braind` includes a built-in single-owner **OAuth 2.1 + PKCE + Dynamic Client Registration** server so web and mobile AI connectors can log in directly using your own passphrase—no Auth0 or Keycloak. Remote web/mobile connectors require a reachable HTTPS URL; pick one of two boring setups:
 
@@ -151,6 +151,7 @@ Drop a `SCHEMA.md` (or `wiki/SCHEMA.md` / `BRAIN.md`) in your vault describing h
 | Grok (web/mobile) | Remote HTTP + OAuth 2.1 | Custom MCP connector (`grok.com/connectors`); DCR or `braind oauth add-client`. |
 | Claude (web/mobile) | Remote HTTP + OAuth 2.1 | Custom MCP connector (requires plan with remote MCP connectors). |
 | ChatGPT (web/mobile) | Remote HTTP + OAuth 2.1 | Custom MCP connector (requires plan with custom MCP connectors). |
+| Gemini (web) | Remote HTTP + OAuth 2.1 | Custom MCP app (`Settings & help` -> `Connected Apps` -> `Custom apps`); uses DCR. |
 
 ---
 
